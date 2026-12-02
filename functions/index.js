@@ -590,7 +590,7 @@ function scheduledSprinklerReminder(settings, scheduledAt) {
         run: startsAt / 1000,
         phase: minutes === 60 ? "reminder60" : "reminder30",
         title: `Scheduled Sprinkler in ${lead}`,
-        body: `The daily sprinkler run is scheduled for ${schedule}. It may be skipped based on the pig surface temperature at that time.`,
+        body: `Due at ${schedule}. Run depends on pig temperature.`,
     };
 }
 
