@@ -5,7 +5,7 @@ const { logger } = require("firebase-functions");
 // API was removed in firebase-admin v14).
 const { initializeApp } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
-const { getFirestore, Timestamp } = require("firebase-admin/firestore");
+const { FieldValue, getFirestore, Timestamp } = require("firebase-admin/firestore");
 const { getMessaging } = require("firebase-admin/messaging");
 initializeApp();
 
@@ -564,7 +564,7 @@ async function sendScheduledSprinklerAlerts(firestore, admin, alerts) {
     }
 }
 
-function scheduledSprinklerReminder(settings, scheduledAt) {
+function nextScheduledSprinklerRun(settings, scheduledAt) {
     if (settings?.isIotEnabled !== true || settings.isSprinklerAuto !== true ||
         !Object.hasOwn(settings, "maxTemp") || !Number.isFinite(scheduledAt)) {
         return null;
@@ -583,6 +583,11 @@ function scheduledSprinklerReminder(settings, scheduledAt) {
     let startsAt = dayStart + clockMinute * minuteMs;
     if (startsAt <= tick) startsAt += DAY_MS;
     const minutes = (startsAt - tick) / minuteMs;
+    return { startsAt, minutes, schedule };
+}
+
+function scheduledSprinklerReminder(run) {
+    const { startsAt, minutes, schedule } = run;
     if (minutes !== 60 && minutes !== 30) return null;
 
     const lead = minutes === 60 ? "1 Hour" : "30 Minutes";
@@ -594,14 +599,85 @@ function scheduledSprinklerReminder(settings, scheduledAt) {
     };
 }
 
+const SPRINKLER_READING_MAX_AGE_MS = 60_000;
+
+async function requestScheduledSprinklerSkip(firestore, config, scheduledAt) {
+    const sensor = firestore.collection("live_sensor").doc("latest");
+    return firestore.runTransaction(async (transaction) => {
+        const settings = (await transaction.get(config)).data();
+        const run = nextScheduledSprinklerRun(settings, scheduledAt);
+        if (settings?.scheduledSprinklerPause || run?.minutes !== 5 ||
+            !Number.isFinite(settings.maxTemp) || Date.now() >= run.startsAt) {
+            return null;
+        }
+
+        const reading = (await transaction.get(sensor)).data();
+        const age = Date.now() - reading?.timestamp?.toMillis?.();
+        if (reading?.pigBodyTempValid === false || !Number.isFinite(reading?.pigBodyTemp) ||
+            !Number.isFinite(age) || age < 0 || age > SPRINKLER_READING_MAX_AGE_MS ||
+            reading.pigBodyTemp >= settings.maxTemp || Date.now() >= run.startsAt) {
+            return null;
+        }
+
+        const duration = Number.isInteger(settings.durationMins) && settings.durationMins > 0
+            ? settings.durationMins
+            : 5;
+        transaction.update(config, {
+            isSprinklerAuto: false,
+            scheduledSprinklerPause: {
+                schedule: run.schedule,
+                durationMins: settings.durationMins ?? null,
+                maxTemp: settings.maxTemp,
+                // Leave automatic mode off through the scheduled run and its start minute.
+                resumeAt: run.startsAt + (duration + 1) * 60_000,
+            },
+        });
+        return {
+            run: run.startsAt / 1000,
+            phase: "skip_requested",
+            title: "Sprinkler Skip Requested",
+            body: `${run.schedule} run paused. Pig temperature is below the limit.`,
+        };
+    });
+}
+
+async function clearScheduledSprinklerPause(firestore, config) {
+    await firestore.runTransaction(async (transaction) => {
+        const settings = (await transaction.get(config)).data();
+        const pause = settings?.scheduledSprinklerPause;
+        if (!pause) return;
+
+        const stillPaused = settings.isIotEnabled === true && settings.isSprinklerAuto === false &&
+            settings.schedule === pause.schedule && (settings.durationMins ?? null) === pause.durationMins &&
+            settings.maxTemp === pause.maxTemp;
+        if (stillPaused && Date.now() < pause.resumeAt) return;
+
+        const updates = { scheduledSprinklerPause: FieldValue.delete() };
+        if (stillPaused) updates.isSprinklerAuto = true;
+        transaction.update(config, updates);
+    });
+}
+
 exports.scheduledSprinklerReminderCheck = onSchedule({
     schedule: "* * * * *",
     timeZone: "Asia/Manila",
 }, async (event) => {
     const firestore = getFirestore();
-    const settings = (await firestore.collection("sprinkler_settings").doc("config").get()).data();
-    const alert = scheduledSprinklerReminder(settings, Date.parse(event.scheduleTime));
-    if (!alert || Date.now() >= alert.run * 1000) return;
+    const config = firestore.collection("sprinkler_settings").doc("config");
+    const settings = (await config.get()).data();
+    if (settings?.scheduledSprinklerPause) {
+        await clearScheduledSprinklerPause(firestore, config);
+        return;
+    }
+
+    const scheduledAt = Date.parse(event.scheduleTime);
+    const run = nextScheduledSprinklerRun(settings, scheduledAt);
+    if (!run || Date.now() >= run.startsAt) return;
+
+    const alert = run.minutes === 5
+        ? await requestScheduledSprinklerSkip(firestore, config, scheduledAt)
+        : scheduledSprinklerReminder(run);
+    if (!alert) return;
 
     const admins = await getIotAdmins(firestore);
     await Promise.all(admins.map((admin) => sendScheduledSprinklerAlerts(firestore, admin, [alert])));
