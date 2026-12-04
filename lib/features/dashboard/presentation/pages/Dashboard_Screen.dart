@@ -83,6 +83,21 @@ class _LiveLifecycle with WidgetsBindingObserver {
 }
 
 class LiveSensorService {
+  static String? manualSprinklerActivationError() {
+    final data = latestData.value;
+    final waterLevel = data?['waterPct'];
+    if (sensorStatus.value != 'Sensor Online' ||
+        data?['waterValid'] == false ||
+        waterLevel is! num ||
+        !waterLevel.isFinite) {
+      return 'Cannot activate the sprinkler until the water level is available.';
+    }
+    if (waterLevel <= 15) {
+      return 'Water level is 15% or lower. Refill the tank before activating the sprinkler.';
+    }
+    return null;
+  }
+
   static Timer? _timer;
   static StreamSubscription<DocumentSnapshot>? _firestoreSub;
   static StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
@@ -1724,6 +1739,14 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
   Future<void> _toggleSprinkler(bool turnOn) async {
+    if (turnOn) {
+      final error = LiveSensorService.manualSprinklerActivationError();
+      if (error != null) {
+        CustomSnackbar.show(context: context, message: error, isError: true);
+        return;
+      }
+    }
+
     setState(() => _isSprinklerLoading = true);
     try {
       // Fire the LAN command first — this is what makes the relay flip

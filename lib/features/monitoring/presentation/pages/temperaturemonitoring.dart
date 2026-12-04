@@ -1537,6 +1537,14 @@ double? _holdTemp;      // average reading of the held hour
   // ── Sprinkler ───────────────────────────────────────────────────────────────
 
   Future<void> _toggleSprinkler(bool turnOn) async {
+    if (turnOn) {
+      final error = LiveSensorService.manualSprinklerActivationError();
+      if (error != null) {
+        CustomSnackbar.show(context: context, message: error, isError: true);
+        return;
+      }
+    }
+
     setState(() => _isSprinklerLoading = true);
     try {
       // Fire the LAN command first — this is what makes the relay flip

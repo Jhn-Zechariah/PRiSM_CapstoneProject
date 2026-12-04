@@ -781,11 +781,46 @@ exports.scheduledSprinklerReminderCheck = onSchedule({
     await Promise.all(admins.map((admin) => sendScheduledSprinklerAlerts(firestore, admin, alerts)));
 });
 
+function sprinklerNeedsLowWaterShutoff(reading) {
+    return reading?.sprinkler === true && reading.waterValid !== false &&
+        Number.isFinite(reading.waterPct) && reading.waterPct >= 0 && reading.waterPct <= 15;
+}
+
+async function requestLowWaterShutoff(firestore, sensorRef) {
+    const command = firestore.collection("sprinkler_command").doc("pending");
+    const waterPct = await firestore.runTransaction(async (transaction) => {
+        // A delayed sensor event must not stop a later run after the tank is refilled.
+        const snapshot = await transaction.get(sensorRef);
+        const reading = snapshot.data();
+        const age = Date.now() - snapshot.updateTime?.toMillis();
+        if (!sprinklerNeedsLowWaterShutoff(reading) || !Number.isFinite(age) ||
+            age < 0 || age > SPRINKLER_READING_MAX_AGE_MS) {
+            return null;
+        }
+
+        if ((await transaction.get(command)).get("state") === "off") return null;
+        transaction.set(command, { state: "off" }, { merge: true });
+        return reading.waterPct;
+    });
+    if (waterPct !== null) logger.info("Requested sprinkler shutoff for low water", { waterPct });
+}
+
 exports.onLiveSensorUpdate = onDocumentWritten(
     "live_sensor/latest",
     async (event) => {
-        const after = event.data?.after?.data();
+        const snapshot = event.data?.after;
+        const after = snapshot?.data();
         if (!after) return; // doc deleted, nothing to check
+
+        const firestore = getFirestore();
+        if (sprinklerNeedsLowWaterShutoff(after)) {
+            try {
+                await requestLowWaterShutoff(firestore, snapshot.ref);
+            } catch (error) {
+                // Another live reading will retry while the sprinkler is still running.
+                logger.error("Failed to request sprinkler low-water shutoff", error);
+            }
+        }
 
         // Field names as written by the ESP32 firmware. A reading flagged
         // invalid (sensor read failed) is treated as missing.
@@ -802,7 +837,6 @@ exports.onLiveSensorUpdate = onDocumentWritten(
         // This runs on every ESP32 push (~8,640/day). Reading the admins on
         // every push used most of the daily Firestore read quota, so the list
         // is cached per function instance and refreshed at most once a minute.
-        const firestore = getFirestore();
         const cachedAdmins = await getIotAdmins(firestore);
 
         for (const cached of cachedAdmins) {
