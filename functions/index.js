@@ -536,7 +536,10 @@ function scheduledSprinklerAlerts(before, after) {
 
 async function sendScheduledSprinklerAlerts(firestore, admin, alerts) {
     for (const alert of alerts) {
-        const prefs = await firestore.runTransaction(async (transaction) => {
+        const deliveryField = `scheduledSprinklerAlertState.${alert.phase}`;
+        const attemptKey = `${alert.phase}Attempt`;
+        const attemptField = `scheduledSprinklerAlertState.${attemptKey}`;
+        const claim = await firestore.runTransaction(async (transaction) => {
             const account = (await transaction.get(admin.ref)).data();
             const preferences = account?.notificationPreferences || {};
             if (account?.iotThresholds?.isIotEnabled !== true || preferences.isNotifEnabled === false) {
@@ -546,20 +549,50 @@ async function sendScheduledSprinklerAlerts(firestore, admin, alerts) {
             if (alert.run <= (state[alert.phase] || 0)) return null;
             // Suppress a late start event if this run's end was already processed.
             if (alert.phase === "started" && alert.run <= (state.ended || 0)) return null;
-            transaction.update(admin.ref, {
-                [`scheduledSprinklerAlertState.${alert.phase}`]: alert.run,
-            });
-            return preferences;
-        });
-        if (prefs === null) continue;
+            if (alert.expiresAt === undefined) {
+                transaction.update(admin.ref, { [deliveryField]: alert.run });
+                return { preferences };
+            }
 
-        const devices = await safeSend(admin.id, {
+            const now = Date.now();
+            const pending = state[attemptKey];
+            if (now >= alert.expiresAt || (pending && pending.until > now)) return null;
+
+            // Claim an attempt so concurrent scheduler invocations cannot send the same alert.
+            // A later tick can retry if FCM fails or the invocation stops mid-send.
+            const attempt = { run: alert.run, until: now + 60_000 };
+            transaction.update(admin.ref, { [attemptField]: attempt });
+            return { preferences, attempt };
+        });
+        if (claim === null) continue;
+
+        const { preferences, attempt } = claim;
+        const android = { notification: { channelId: channelFor(preferences) } };
+        if (attempt) {
+            android.priority = "high";
+            android.ttl = Math.max(0, alert.expiresAt - Date.now());
+            android.notification.tag = `sprinkler-${alert.phase}-${alert.run}`;
+        }
+        const devices = android.ttl === 0 ? 0 : await safeSend(admin.id, {
             notification: { title: alert.title, body: alert.body },
-            android: { notification: { channelId: channelFor(prefs) } },
+            android,
             data: { type: `scheduled_sprinkler_${alert.phase}` },
         });
         if (devices > 0) {
             logger.info("FCM accepted scheduled sprinkler alert", { phase: alert.phase, devices });
+        }
+        if (attempt) {
+            await firestore.runTransaction(async (transaction) => {
+                const state = (await transaction.get(admin.ref)).data()?.scheduledSprinklerAlertState;
+                const pending = state?.[attemptKey];
+                if (pending?.run !== alert.run || pending.until !== attempt.until) return;
+                const updates = { [attemptField]: FieldValue.delete() };
+                if (devices > 0) updates[deliveryField] = alert.run;
+                transaction.update(admin.ref, updates);
+            });
+            if (devices === 0) {
+                logger.warn("FCM did not accept sprinkler pause notification", { phase: alert.phase, run: alert.run });
+            }
         }
     }
 }
@@ -600,14 +633,26 @@ function scheduledSprinklerReminder(run) {
 }
 
 const SPRINKLER_READING_MAX_AGE_MS = 60_000;
+const SPRINKLER_CATCHUP_MS = 5 * 60_000;
+const SPRINKLER_CLOCK_BUFFER_MS = 60_000;
+const SPRINKLER_RESTORED_ALERT_WINDOW_MS = 5 * 60_000;
 
-async function requestScheduledSprinklerSkip(firestore, config, scheduledAt) {
+function sprinklerResumeAt(startsAt) {
+    // The deployed ESP32 accepts starts in the scheduled minute and the four
+    // following minutes. Allow one more minute for clock differences.
+    return startsAt + SPRINKLER_CATCHUP_MS + SPRINKLER_CLOCK_BUFFER_MS;
+}
+
+async function requestScheduledSprinklerSkip(firestore, config, pauseRef, scheduledAt) {
     const sensor = firestore.collection("live_sensor").doc("latest");
     return firestore.runTransaction(async (transaction) => {
-        const settings = (await transaction.get(config)).data();
+        const [configSnapshot, pauseSnapshot] = await transaction.getAll(config, pauseRef);
+        const settings = configSnapshot.data();
+        const currentPause = pauseSnapshot.data();
         const run = nextScheduledSprinklerRun(settings, scheduledAt);
         if (settings?.scheduledSprinklerPause || run?.minutes !== 5 ||
-            !Number.isFinite(settings.maxTemp) || Date.now() >= run.startsAt) {
+            !Number.isFinite(settings.maxTemp) || Date.now() >= run.startsAt ||
+            (currentPause && (!currentPause.restoredAt || currentPause.startsAt === run.startsAt))) {
             return null;
         }
 
@@ -619,43 +664,80 @@ async function requestScheduledSprinklerSkip(firestore, config, scheduledAt) {
             return null;
         }
 
-        const duration = Number.isInteger(settings.durationMins) && settings.durationMins > 0
-            ? settings.durationMins
-            : 5;
-        transaction.update(config, {
-            isSprinklerAuto: false,
-            scheduledSprinklerPause: {
-                schedule: run.schedule,
-                durationMins: settings.durationMins ?? null,
-                maxTemp: settings.maxTemp,
-                // Leave automatic mode off through the scheduled run and its start minute.
-                resumeAt: run.startsAt + (duration + 1) * 60_000,
-            },
-        });
-        return {
-            run: run.startsAt / 1000,
-            phase: "skip_requested",
-            title: "Sprinkler Skip Requested",
-            body: `${run.schedule} run paused. Pig temperature is below the limit.`,
+        const pause = {
+            schedule: run.schedule,
+            startsAt: run.startsAt,
+            durationMins: settings.durationMins ?? null,
+            maxTemp: settings.maxTemp,
+            resumeAt: sprinklerResumeAt(run.startsAt),
         };
+        // Keep server-only metadata out of the ESP32's fixed-size JSON config.
+        transaction.update(config, { isSprinklerAuto: false });
+        transaction.set(pauseRef, pause);
+        return pause;
     });
 }
 
-async function clearScheduledSprinklerPause(firestore, config) {
-    await firestore.runTransaction(async (transaction) => {
-        const settings = (await transaction.get(config)).data();
-        const pause = settings?.scheduledSprinklerPause;
-        if (!pause) return;
+function sprinklerPauseMatches(settings, pause) {
+    return settings?.isIotEnabled === true && settings.isSprinklerAuto === false &&
+        settings.schedule === pause.schedule && (settings.durationMins ?? null) === pause.durationMins &&
+        settings.maxTemp === pause.maxTemp;
+}
 
-        const stillPaused = settings.isIotEnabled === true && settings.isSprinklerAuto === false &&
-            settings.schedule === pause.schedule && (settings.durationMins ?? null) === pause.durationMins &&
-            settings.maxTemp === pause.maxTemp;
-        if (stillPaused && Date.now() < pause.resumeAt) return;
+async function advanceScheduledSprinklerPause(firestore, config, pauseRef) {
+    return firestore.runTransaction(async (transaction) => {
+        const [configSnapshot, pauseSnapshot] = await transaction.getAll(config, pauseRef);
+        const settings = configSnapshot.data();
+        const legacy = settings?.scheduledSprinklerPause;
+        let pause = pauseSnapshot.data();
+        const configUpdates = {};
 
-        const updates = { scheduledSprinklerPause: FieldValue.delete() };
-        if (stillPaused) updates.isSprinklerAuto = true;
-        transaction.update(config, updates);
+        if (legacy) {
+            // Recover a pause created by the previous function before deployment.
+            const duration = Number.isInteger(legacy.durationMins) && legacy.durationMins > 0
+                ? legacy.durationMins
+                : 5;
+            const startsAt = legacy.resumeAt - (duration + 1) * 60_000;
+            pause = { ...legacy, startsAt, resumeAt: Math.max(legacy.resumeAt, sprinklerResumeAt(startsAt)) };
+            configUpdates.scheduledSprinklerPause = FieldValue.delete();
+        }
+        if (!pause || pause.restoredAt) return pause;
+
+        if (!sprinklerPauseMatches(settings, pause)) {
+            transaction.delete(pauseRef);
+            if (legacy) transaction.update(config, configUpdates);
+            return null;
+        }
+
+        const now = Date.now();
+        if (now >= pause.resumeAt) {
+            transaction.update(config, { ...configUpdates, isSprinklerAuto: true });
+            const restored = { ...pause, restoredAt: now };
+            transaction.set(pauseRef, restored);
+            return restored;
+        }
+        if (legacy) {
+            transaction.update(config, configUpdates);
+            transaction.set(pauseRef, pause);
+        }
+        return pause;
     });
+}
+
+function sprinklerPauseAlert(pause) {
+    const restored = pause.restoredAt !== undefined;
+    const expiresAt = restored ? pause.restoredAt + SPRINKLER_RESTORED_ALERT_WINDOW_MS : pause.startsAt;
+    if (Date.now() >= expiresAt) return null;
+
+    return {
+        run: pause.startsAt / 1000,
+        expiresAt,
+        phase: restored ? "auto_resumed" : "skip_requested",
+        title: restored ? "Automatic Sprinkler Back On" : "Sprinkler Skip Requested",
+        body: restored
+            ? "Automatic mode is on for the next scheduled run."
+            : `${pause.schedule} run paused. Pig temperature is below the limit.`,
+    };
 }
 
 exports.scheduledSprinklerReminderCheck = onSchedule({
@@ -664,23 +746,39 @@ exports.scheduledSprinklerReminderCheck = onSchedule({
 }, async (event) => {
     const firestore = getFirestore();
     const config = firestore.collection("sprinkler_settings").doc("config");
-    const settings = (await config.get()).data();
-    if (settings?.scheduledSprinklerPause) {
-        await clearScheduledSprinklerPause(firestore, config);
-        return;
+    const pauseRef = firestore.collection("sprinkler_automation").doc("scheduled_pause");
+    const [configSnapshot, pauseSnapshot] = await firestore.getAll(config, pauseRef);
+    const settings = configSnapshot.data();
+    let pause = pauseSnapshot.data();
+    if (settings?.scheduledSprinklerPause || (pause && !pause.restoredAt &&
+        (Date.now() >= pause.resumeAt || !sprinklerPauseMatches(settings, pause)))) {
+        pause = await advanceScheduledSprinklerPause(firestore, config, pauseRef);
     }
 
+    const alerts = [];
     const scheduledAt = Date.parse(event.scheduleTime);
     const run = nextScheduledSprinklerRun(settings, scheduledAt);
-    if (!run || Date.now() >= run.startsAt) return;
+    if (run && Date.now() < run.startsAt) {
+        if (run.minutes === 5) {
+            const requested = await requestScheduledSprinklerSkip(firestore, config, pauseRef, scheduledAt);
+            if (requested) pause = requested;
+        } else {
+            const reminder = scheduledSprinklerReminder(run);
+            if (reminder) alerts.push(reminder);
+        }
+    }
 
-    const alert = run.minutes === 5
-        ? await requestScheduledSprinklerSkip(firestore, config, scheduledAt)
-        : scheduledSprinklerReminder(run);
-    if (!alert) return;
+    if (pause) {
+        const alert = sprinklerPauseAlert(pause);
+        if (alert) alerts.push(alert);
+    }
+    if (alerts.length === 0) return;
 
     const admins = await getIotAdmins(firestore);
-    await Promise.all(admins.map((admin) => sendScheduledSprinklerAlerts(firestore, admin, [alert])));
+    if (admins.length === 0 && alerts.some((alert) => alert.expiresAt !== undefined)) {
+        logger.warn("No eligible farm accounts for sprinkler pause notification");
+    }
+    await Promise.all(admins.map((admin) => sendScheduledSprinklerAlerts(firestore, admin, alerts)));
 });
 
 exports.onLiveSensorUpdate = onDocumentWritten(

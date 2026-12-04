@@ -147,14 +147,12 @@ class FirebaseProfileRepo implements ProfileRepo {
   // --- UPDATE NOTIFICATION PREFERENCES ---
   @override
   Future<void> updateNotificationPreferences(String userId, Map<String, bool> preferences) async {
-    try {
-      await firestore.collection('admins').doc(userId).set({
-        'notificationPreferences': preferences,
-        'preferencesUpdatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-      print("✅ Notification preferences successfully synced to Firestore");
-    } catch (e) {
-      print("❌ Error updating notification preferences in Firestore: $e");
+    if (firebaseAuth.currentUser?.uid != userId) {
+      throw StateError('Account changed while saving notification preferences.');
     }
+    await firestore.collection('admins').doc(userId).set({
+      'notificationPreferences': preferences,
+      'preferencesUpdatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
   }
 }

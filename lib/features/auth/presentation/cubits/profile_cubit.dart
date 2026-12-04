@@ -30,12 +30,8 @@ class ProfileCubit extends Cubit<ProfileState> {
   }
 
   // --- Sync Notification Preferences ---
-  Future<void> syncNotificationPreferences(String userId, Map<String, bool> preferences) async {
-    try {
-      await profileRepo.updateNotificationPreferences(userId, preferences);
-    } catch (e) {
-      print("Error syncing notification preferences in Cubit: $e");
-    }
+  Future<void> syncNotificationPreferences(String userId, Map<String, bool> preferences) {
+    return profileRepo.updateNotificationPreferences(userId, preferences);
   }
 
   // --- Update Username ---

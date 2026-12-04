@@ -1,7 +1,9 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../../../../core/services/account_cache_policy.dart';
 import '../../../../core/widgets/snackbar.dart';
 import '../../../auth/presentation/cubits/profile_cubit.dart';
 import '../../../../core/services/notification_feedback.dart';
@@ -28,6 +30,8 @@ class _NotificationControlsDialogState
   bool isSoundOn = true;
   bool isVibrateOn = true;
   bool _isLoading = true;
+  bool _isSaving = false;
+  bool _showingLocalPreferences = false;
   final String? _accountUid = FirebaseAuth.instance.currentUser?.uid;
 
   @override
@@ -36,65 +40,105 @@ class _NotificationControlsDialogState
     _loadPreferences();
   }
 
-  // Load preferences from SharedPreferences
   Future<void> _loadPreferences() async {
     final prefs = await SharedPreferences.getInstance();
-    if (!mounted) return;
+    Map<dynamic, dynamic>? accountPreferences;
+    var loadedFromAccount = false;
+    final uid = _accountUid;
+
+    if (uid != null && mounted && FirebaseAuth.instance.currentUser?.uid == uid) {
+      try {
+        final snapshot = await FirebaseFirestore.instance
+            .collection('admins')
+            .doc(uid)
+            .getForAccount(const GetOptions(source: Source.server))
+            .timeout(const Duration(seconds: 10));
+        if (!snapshot.metadata.hasPendingWrites) {
+          final data = snapshot.data()?['notificationPreferences'];
+          accountPreferences = data is Map ? data : null;
+          loadedFromAccount = true;
+        }
+      } catch (error) {
+        debugPrint('Could not load account notification preferences: $error');
+      }
+    }
+
+    if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
+    bool preference(String key) {
+      if (!loadedFromAccount) return prefs.getBool(key) ?? true;
+      final value = accountPreferences?[key];
+      return value is bool ? value : true;
+    }
+
     setState(() {
-      isNotifEnabled = prefs.getBool('isNotifEnabled') ?? true;
-      isHighTempAlert = prefs.getBool('isHighTempAlert') ?? true;
-      isHighHumidityAlert = prefs.getBool('isHighHumidityAlert') ?? true;
-      isHighAirTempAlert = prefs.getBool('isHighAirTempAlert') ?? true;
-      isLowStockAlert = prefs.getBool('isLowStockAlert') ?? true;
-      isVaxSchedAlert = prefs.getBool('isVaxSchedAlert') ?? true;
-      isMedExpAlert = prefs.getBool('isMedExpAlert') ?? true;
-      isSoundOn = prefs.getBool('isSoundOn') ?? true;
-      isVibrateOn = prefs.getBool('isVibrateOn') ?? true;
+      isNotifEnabled = preference('isNotifEnabled');
+      isHighTempAlert = preference('isHighTempAlert');
+      isHighHumidityAlert = preference('isHighHumidityAlert');
+      isHighAirTempAlert = preference('isHighAirTempAlert');
+      isLowStockAlert = preference('isLowStockAlert');
+      isVaxSchedAlert = preference('isVaxSchedAlert');
+      isMedExpAlert = preference('isMedExpAlert');
+      isSoundOn = preference('isSoundOn');
+      isVibrateOn = preference('isVibrateOn');
+      _showingLocalPreferences = !loadedFromAccount;
       _isLoading = false;
     });
   }
 
-  // Save preferences to SharedPreferences AND sync to Firestore
   Future<void> _savePreferences() async {
     final uid = _accountUid;
-    if (uid == null || FirebaseAuth.instance.currentUser?.uid != uid) return;
-    final prefs = await SharedPreferences.getInstance();
-    if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
-    await prefs.setBool('isNotifEnabled', isNotifEnabled);
-    if (widget.canAccessSensors) {
-      await prefs.setBool('isHighTempAlert', isHighTempAlert);
-      await prefs.setBool('isHighHumidityAlert', isHighHumidityAlert);
-      await prefs.setBool('isHighAirTempAlert', isHighAirTempAlert);
-    }
-    await prefs.setBool('isLowStockAlert', isLowStockAlert);
-    await prefs.setBool('isVaxSchedAlert', isVaxSchedAlert);
-    await prefs.setBool('isMedExpAlert', isMedExpAlert);
-    await prefs.setBool('isSoundOn', isSoundOn);
-    await prefs.setBool('isVibrateOn', isVibrateOn);
+    if (_isSaving || uid == null || FirebaseAuth.instance.currentUser?.uid != uid) return;
 
-    // 🔹 Synchronize preferences to Firestore for backend reference
-    if (mounted) {
-      if (FirebaseAuth.instance.currentUser?.uid != uid) return;
-      final profileCubit = context.read<ProfileCubit>();
-      await profileCubit.syncNotificationPreferences(uid, {
-        'isNotifEnabled': isNotifEnabled,
-        if (widget.canAccessSensors) ...{
-          'isHighTempAlert': isHighTempAlert,
-          'isHighHumidityAlert': isHighHumidityAlert,
-          'isHighAirTempAlert': isHighAirTempAlert,
-        },
-        'isLowStockAlert': isLowStockAlert,
-        'isVaxSchedAlert': isVaxSchedAlert,
-        'isMedExpAlert': isMedExpAlert,
-        'isSoundOn': isSoundOn,
-        'isVibrateOn': isVibrateOn,
-      });
+    final preferences = {
+      'isNotifEnabled': isNotifEnabled,
+      if (widget.canAccessSensors) ...{
+        'isHighTempAlert': isHighTempAlert,
+        'isHighHumidityAlert': isHighHumidityAlert,
+        'isHighAirTempAlert': isHighAirTempAlert,
+      },
+      'isLowStockAlert': isLowStockAlert,
+      'isVaxSchedAlert': isVaxSchedAlert,
+      'isMedExpAlert': isMedExpAlert,
+      'isSoundOn': isSoundOn,
+      'isVibrateOn': isVibrateOn,
+    };
+    final profileCubit = context.read<ProfileCubit>();
+    setState(() => _isSaving = true);
+
+    var accountSaved = false;
+    try {
+      await profileCubit
+          .syncNotificationPreferences(uid, preferences)
+          .timeout(const Duration(seconds: 10));
+      accountSaved = true;
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
+
+      final prefs = await SharedPreferences.getInstance();
+      for (final entry in preferences.entries) {
+        if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
+        if (!await prefs.setBool(entry.key, entry.value)) {
+          throw StateError('This phone could not save notification preferences.');
+        }
+      }
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
+
+      CustomSnackbar.show(
+        context: context,
+        message: 'Notification preferences saved and synced!',
+      );
+      Navigator.pop(context);
+    } catch (error) {
+      debugPrint('Could not save notification preferences: $error');
       if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
       CustomSnackbar.show(
         context: context,
-        message: "Notification preferences saved and synced!",
+        message: accountSaved
+            ? 'Saved to your account, but this phone could not apply the settings.'
+            : 'Could not confirm the save. Check your connection and try again.',
+        isError: true,
       );
-      Navigator.pop(context);
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
     }
   }
 
@@ -129,6 +173,10 @@ class _NotificationControlsDialogState
             ),
             const SizedBox(height: 24),
 
+            if (_showingLocalPreferences) ...[
+              const Text('Showing settings saved on this phone.'),
+              const SizedBox(height: 8),
+            ],
             _buildSectionHeader('Notification', textColor),
             const SizedBox(height: 8),
             _buildSwitchRow(
@@ -259,7 +307,11 @@ class _NotificationControlsDialogState
                   () => Navigator.pop(context),
                 ),
                 const SizedBox(width: 8),
-                _buildActionButton('Save', textColor, _savePreferences),
+                _buildActionButton(
+                  _isSaving ? 'Saving…' : 'Save',
+                  textColor,
+                  _savePreferences,
+                ),
               ],
             ),
           ],
@@ -292,7 +344,7 @@ class _NotificationControlsDialogState
     VoidCallback onPressed,
   ) {
     return TextButton(
-      onPressed: onPressed,
+      onPressed: _isSaving ? null : onPressed,
       child: Text(
         label,
         style: TextStyle(color: color, fontWeight: FontWeight.bold),
@@ -325,7 +377,7 @@ class _NotificationControlsDialogState
         ),
         Switch(
           value: value,
-          onChanged: isEnabled ? onChanged : null,
+          onChanged: isEnabled && !_isSaving ? onChanged : null,
           activeThumbColor: Colors.white,
           activeTrackColor: Colors.green[600],
         ),
@@ -358,7 +410,7 @@ class _NotificationControlsDialogState
         ),
         Switch(
           value: value,
-          onChanged: isEnabled ? onChanged : null,
+          onChanged: isEnabled && !_isSaving ? onChanged : null,
           activeThumbColor: Colors.white,
           activeTrackColor: Colors.green[600],
         ),
