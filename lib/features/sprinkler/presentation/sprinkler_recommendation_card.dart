@@ -58,6 +58,11 @@ class SprinklerRecommendationCard extends StatelessWidget {
       final countdownPrimary = advice?.action == AdviceAction.wait;
       final isInspection = advice?.action == AdviceAction.inspect;
       final wait = advice?.waitRemaining;
+      final waiting = wait != null && wait > Duration.zero;
+      final lastSprinkling = formatLastSprinkling(
+        advice?.lastCompletion,
+        now: DateTime.now(),
+      );
       final running = advice?.runRemaining;
       final minimum = advice?.minimumSprayMinutes;
       final maximum = advice?.maximumSprayMinutes;
@@ -99,40 +104,70 @@ class SprinklerRecommendationCard extends StatelessWidget {
                   const LinearProgressIndicator(),
                 const SizedBox(height: 12),
               ] else ...[
-                Text(
-                  advice.condition,
-                  style: TextStyle(color: accent, fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  advice.title,
-                  style: Theme.of(
-                    context,
-                  ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
-                ),
-                if (countdownPrimary && wait != null)
-                  Text(
-                    formatSprinklerCountdown(wait),
-                    style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                      color: accent,
-                      fontWeight: FontWeight.w700,
-                      fontFeatures: const [FontFeature.tabularFigures()],
+                Container(
+                  key: const ValueKey('sprinkler-guidance'),
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: dark ? 0.16 : 0.08),
+                    border: Border.all(
+                      color: accent.withValues(alpha: dark ? 0.40 : 0.25),
                     ),
+                    borderRadius: BorderRadius.circular(12),
                   ),
-                const SizedBox(height: 4),
-                Text(advice.reason),
-                if (minimum != null && maximum != null) ...[
-                  const SizedBox(height: 4),
-                  Text(
-                    minimum == maximum
-                        ? 'Suggested duration · $minimum minute${minimum == 1 ? '' : 's'}'
-                        : 'Suggested duration · $minimum–$maximum minutes',
-                    style: TextStyle(
-                      color: accent,
-                      fontWeight: FontWeight.w600,
-                    ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        advice.condition,
+                        style: TextStyle(
+                          color: accent,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        advice.title,
+                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      if (countdownPrimary && waiting)
+                        Text(
+                          formatSprinklerCountdown(wait),
+                          style: Theme.of(context).textTheme.headlineMedium
+                              ?.copyWith(
+                                color: accent,
+                                fontWeight: FontWeight.w700,
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                              ),
+                        ),
+                      const SizedBox(height: 6),
+                      Text(
+                        advice.reason,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (minimum != null && maximum != null) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          minimum == maximum
+                              ? 'Suggested duration · $minimum minute${minimum == 1 ? '' : 's'}'
+                              : 'Suggested duration · $minimum–$maximum minutes',
+                          style: TextStyle(
+                            color: accent,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                      if (!advice.isRunning && waiting) ...[
+                        const SizedBox(height: 4),
+                        Text(_dryingReminder(wait)),
+                      ],
+                    ],
                   ),
-                ],
+                ),
                 if (isInspection && advice.isRunning) ...[
                   const SizedBox(height: 6),
                   const Text('Sprinkler is running.'),
@@ -146,21 +181,13 @@ class SprinklerRecommendationCard extends StatelessWidget {
                   Text(
                     advice.lastCompletion == null
                         ? 'Last sprinkling · Unavailable'
-                        : '${advice.lastStopObserved ? 'Sprinkler seen OFF' : 'Last sprinkling completed'} · ${formatSprinklerTime(advice.lastCompletion, date: true)}',
+                        : '${advice.lastStopObserved ? 'Sprinkler seen OFF' : 'Last sprinkling completed'} · $lastSprinkling',
                   ),
                 ],
                 if (advice.intervalMinutes != null &&
-                    (advice.isRunning ||
-                        (wait != null &&
-                            wait > Duration.zero &&
-                            advice.reassessAt != null))) ...[
+                    (advice.isRunning || waiting)) ...[
                   const SizedBox(height: 8),
                   Text('Reassessment interval · ${advice.intervalMinutes} min'),
-                  Text(
-                    advice.isRunning
-                        ? 'Next reassessment · After the sprinkler stops'
-                        : 'Next reassessment · ${formatSprinklerTime(advice.reassessAt, date: true)}',
-                  ),
                 ],
                 if (advice.action == AdviceAction.checkDryness)
                   FilledButton.tonal(
@@ -216,7 +243,7 @@ class SprinklerRecommendationCard extends StatelessWidget {
                         'Environmental risk · ${advice.risk == null ? 'Unavailable' : sprinklerRiskLabel(advice.risk!)}',
                       ),
                       Text(
-                        '${advice.lastStopObserved ? 'OFF observed' : 'Last completion'} · ${formatSprinklerTime(advice.lastCompletion, date: true)}',
+                        '${advice.lastStopObserved ? 'OFF observed' : 'Last completion'} · $lastSprinkling',
                       ),
                       const SizedBox(height: 6),
                       Text(advice.reason),
@@ -230,4 +257,15 @@ class SprinklerRecommendationCard extends StatelessWidget {
       );
     },
   );
+
+  String _dryingReminder(Duration remaining) {
+    if (remaining < const Duration(minutes: 1)) {
+      return 'Check conditions again in less than a minute before sprinkling.';
+    }
+
+    const minute = Duration.microsecondsPerMinute;
+    final minutes = (remaining.inMicroseconds + minute - 1) ~/ minute;
+    return 'Check conditions again in $minutes minute${minutes == 1 ? '' : 's'} '
+        'before sprinkling.';
+  }
 }

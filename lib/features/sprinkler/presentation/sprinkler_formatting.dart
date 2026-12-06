@@ -9,6 +9,22 @@ String formatSprinklerTime(DateTime? time, {bool date = false}) => time == null
         date ? 'MMM d, h:mm a' : 'h:mm a',
       ).format(sprinklerFarmTime(time));
 
+String formatLastSprinkling(DateTime? time, {required DateTime now}) {
+  if (time == null) return 'Unavailable';
+
+  final elapsed = now.difference(time);
+  if (elapsed >= const Duration(days: 1)) {
+    return DateFormat.yMMMd().format(sprinklerFarmTime(time));
+  }
+  if (elapsed.inMinutes <= 0) return 'just now';
+
+  final hours = elapsed.inHours;
+  if (hours > 0) return '$hours hour${hours == 1 ? '' : 's'} ago';
+
+  final minutes = elapsed.inMinutes;
+  return '$minutes minute${minutes == 1 ? '' : 's'} ago';
+}
+
 String formatSprinklerCountdown(Duration duration) {
   final seconds = duration.isNegative
       ? 0
