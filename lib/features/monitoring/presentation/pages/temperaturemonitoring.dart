@@ -11,6 +11,8 @@ import '../../../../core/widgets/build_tab_bar.dart';
 import 'package:prism_app/features/dashboard/presentation/pages/Dashboard_Screen.dart';
 import 'package:prism_app/features/monitoring/data/today_readings_store.dart';
 import 'package:prism_app/features/monitoring/data/monitoring_history_store.dart';
+import 'package:prism_app/features/sprinkler/presentation/sprinkler_confirmation.dart';
+import 'package:prism_app/features/sprinkler/presentation/sprinkler_controller.dart';
 
 const List<String> kTimeRanges = ['This Month', 'This Week', 'Today', 'Custom'];
 const int _kHourlyMinSpanHours =
@@ -143,10 +145,12 @@ double _compressX(double h, List<_Gap> gaps, double blank) {
 class TemperatureMonitoring extends StatefulWidget {
   final VoidCallback? onSwitchToHumidity;
   final ValueChanged<double>? onMaxTempChanged;
+  final SprinklerController? sprinklerController;
   const TemperatureMonitoring({
     super.key,
     this.onSwitchToHumidity,
     this.onMaxTempChanged,
+    this.sprinklerController,
   });
 
   @override
@@ -1743,39 +1747,15 @@ double? _holdTemp;      // average reading of the held hour
       return;
     }
 
-    final action = isOn ? 'Deactivate' : 'Activate';
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Text('$action Sprinkler?'),
-        content: Text(
-          isOn
-              ? 'Are you sure you want to turn the sprinkler off?'
-              : 'Are you sure you want to turn the sprinkler on?',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.grey)),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: isOn ? const Color(0xFFD32F2F) : Colors.green,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(8),
-              ),
-            ),
-            child: Text(action, style: const TextStyle(color: Colors.white)),
-          ),
-        ],
-      ),
+    final confirmed = await confirmManualSprinklerChange(
+      context,
+      turnOn: !isOn,
+      dryingElapsed: widget.sprinklerController?.activeDryingElapsed,
     );
 
     _isSprinklerDialogOpen = false;
-    if (!mounted) return;
-    if (confirmed == true) await _toggleSprinkler(!isOn);
+    if (!mounted || !confirmed || sprinklerNotifier.value != isOn) return;
+    await _toggleSprinkler(!isOn);
   }
 
   // ── Custom range picker ─────────────────────────────────────────────────────

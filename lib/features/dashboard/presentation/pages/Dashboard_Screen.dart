@@ -17,6 +17,11 @@ import 'package:firebase_auth/firebase_auth.dart';
 import '../../../../core/services/ml_service.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:prism_app/features/monitoring/data/today_max_service.dart';
+import 'package:prism_app/features/sprinkler/data/sprinkler_repository.dart';
+import 'package:prism_app/features/sprinkler/domain/sprinkler_recommendation.dart';
+import 'package:prism_app/features/sprinkler/presentation/sprinkler_confirmation.dart';
+import 'package:prism_app/features/sprinkler/presentation/sprinkler_controller.dart';
+import 'package:prism_app/features/sprinkler/presentation/sprinkler_recommendation_card.dart';
 
 // Fallback only. LiveSensorService updates this from the ESP32's own "ip" field.
 String esp32Ip = "192.168.1.8";
@@ -162,6 +167,17 @@ class LiveSensorService {
   static final ValueNotifier<String> sensorStatus = ValueNotifier<String>(
     "Sensor Offline",
   );
+
+  // Advice uses only fresh controller telemetry. The existing button notifier
+  // also reflects requested commands and must not be used as confirmation.
+  static final recommendationTelemetry = ValueNotifier<SprinklerTelemetry?>(null);
+  static String? _recommendationUid;
+
+  static SprinklerTelemetry? readRecommendationTelemetry() =>
+      !_paused && _recommendationUid == AccountCachePolicy.currentUid &&
+          sensorStatus.value == 'Sensor Online'
+      ? recommendationTelemetry.value
+      : null;
 
   /// Call once, guarded, from DashboardScreen.initState().
   static void start() {
@@ -320,7 +336,7 @@ class LiveSensorService {
       );
       connectionStatus.value = "Live";
       _lastLanOkAt = DateTime.now();
-      _markOnline(data);
+      _markOnline(data, fromLan: true);
       // On LAN the Firestore listener only costs a read per ESP32 push.
       await _detachFirestoreFallback();
       return;
@@ -451,7 +467,7 @@ class LiveSensorService {
               '[LiveSensorService] Firestore snapshot received (age ${ageSeconds}s)',
             );
             _lastListenerEventAt = DateTime.now();
-            _markOnline(data);
+            _markOnline(data, forRecommendation: !snap.metadata.isFromCache);
           },
           onError: (e) {
             // A Firestore stream that hits an error (auth token refresh,
@@ -477,7 +493,11 @@ class LiveSensorService {
   /// response is live by construction (a dead ESP32 wouldn't answer at
   /// all), while Firestore-sourced data must first pass the
   /// [_dataAgeSeconds] freshness check at the call site.
-  static void _markOnline(Map<String, dynamic> data) {
+  static void _markOnline(
+    Map<String, dynamic> data, {
+    bool fromLan = false,
+    bool forRecommendation = true,
+  }) {
     debugPrint('[LiveSensorService] _markOnline data=$data');
 
     // Any successful reading immediately resets failed attempts.
@@ -493,7 +513,16 @@ class LiveSensorService {
     _lastUpdateReceivedAt = DateTime.now();
     connectionStatus.value = "Live";
     sensorStatus.value = "Sensor Online";
-    latestData.value = data; // must be LAST so listeners see "Online"
+    if (forRecommendation) {
+      _recommendationUid = AccountCachePolicy.currentUid;
+      recommendationTelemetry.value = decodeTelemetry(
+        data,
+        receivedAt: _lastUpdateReceivedAt!.toUtc(),
+        online: true,
+        fromLan: fromLan,
+      );
+    }
+    latestData.value = data; // listeners see "Online"
 
     SensorMemory.lastConnectionStatus = "Live";
     SensorMemory.lastSensorStatus = "Sensor Online";
@@ -610,6 +639,8 @@ class LiveSensorService {
     WidgetsBinding.instance.removeObserver(_lifecycle);
     _started = false;
     _paused = false;
+    _recommendationUid = null;
+    recommendationTelemetry.value = null;
   }
 }
 
@@ -941,7 +972,9 @@ class SensorMemory {
 }
 
 class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key});
+  const DashboardScreen({super.key, this.sprinklerController});
+
+  final SprinklerController? sprinklerController;
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -1630,9 +1663,18 @@ class _DashboardScreenState extends State<DashboardScreen>
         _mlCondition = isOk
             ? (result['risk_level'] as String? ?? 'Unavailable')
             : (_mlStatusLabels[status] ?? 'Unavailable');
+        // Keep the forecast's monitoring context without repeating the API's
+        // sprinkler instructions, which do not account for drying or history.
         _mlRecommendations = [
-          (isOk ? result['recommendation'] : result['message']) as String? ??
-              'No forecast available.',
+          if (isOk)
+            switch (_mlCondition) {
+              'Good' => 'The forecast indicates stable surface temperatures.',
+              'Needs Attention' => 'Surface temperatures may rise. Check ventilation, water, and shade.',
+              'High Risk' => 'Surface temperatures may rise significantly. Check your pig for signs of distress.',
+              _ => 'Use current readings to guide monitoring.',
+            }
+          else
+            result['message'] as String? ?? 'No forecast available.',
         ];
         _mlForecast15 = isOk
             ? (result['predicted_pig_temp_15min_c'] as num?)?.toDouble()
@@ -1666,8 +1708,8 @@ class _DashboardScreenState extends State<DashboardScreen>
     if (_isSprinklerLoading || _isSprinklerDialogOpen) return;
     _isSprinklerDialogOpen = true;
 
-    if (LiveSensorService.sensorStatus.value != "Sensor Online" &&
-        !_localIsActivated) {
+    final isOn = _localIsActivated;
+    if (LiveSensorService.sensorStatus.value != "Sensor Online" && !isOn) {
       await showDialog(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -1702,40 +1744,15 @@ class _DashboardScreenState extends State<DashboardScreen>
       return;
     }
 
-    final action = _localIsActivated ? 'Deactivate' : 'Activate';
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Text('$action Sprinkler?'),
-        content: Text(
-          _localIsActivated
-              ? 'Are you sure you want to turn the sprinkler off?'
-              : 'Are you sure you want to turn the sprinkler on?',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.grey)),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: _localIsActivated
-                  ? const Color(0xFFD32F2F)
-                  : Colors.green,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(8),
-              ),
-            ),
-            child: Text(action, style: const TextStyle(color: Colors.white)),
-          ),
-        ],
-      ),
+    final confirmed = await confirmManualSprinklerChange(
+      context,
+      turnOn: !isOn,
+      dryingElapsed: widget.sprinklerController?.activeDryingElapsed,
     );
+
     _isSprinklerDialogOpen = false;
-    if (!mounted) return;
-    if (confirmed == true) await _toggleSprinkler(!_localIsActivated);
+    if (!mounted || !confirmed || _localIsActivated != isOn) return;
+    await _toggleSprinkler(!isOn);
   }
 
   Future<void> _toggleSprinkler(bool turnOn) async {
@@ -1913,6 +1930,13 @@ class _DashboardScreenState extends State<DashboardScreen>
             const SizedBox(height: 16),
             _buildWeatherCard(isDarkMode),
             const SizedBox(height: 16),
+            if (widget.sprinklerController case final controller?) ...[
+              SprinklerRecommendationCard(
+                controller: controller,
+                decorationFor: (color) => _bentoDecoration(isDarkMode, accentColor: color),
+              ),
+              const SizedBox(height: 16),
+            ],
             _buildThermalHeatmap(isDarkMode),
             const SizedBox(height: 16),
             _buildQuickStatsRow(isDarkMode),

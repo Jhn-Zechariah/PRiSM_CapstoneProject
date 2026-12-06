@@ -1,0 +1,30 @@
+{
+  "thi": {
+    "temperatureScale": 1.8,
+    "temperatureOffset": 32,
+    "humidityBase": 0.55,
+    "humidityScale": 0.0055,
+    "correctionOffset": 26,
+    "mild": 74,
+    "moderate": 79,
+    "severe": 84
+  },
+  "surfaceCelsius": {
+    "normal": 30,
+    "elevated": 35,
+    "high": 36,
+    "veryHigh": 38
+  },
+  "sprayMinutes": {
+    "short": 1,
+    "long": 2
+  },
+  "reassessment": {
+    "mediumHumidity": 60,
+    "highHumidity": 80,
+    "lowMinutes": 30,
+    "mediumMinutes": 45,
+    "highMinutes": 60
+  },
+  "sensorMaxAgeSeconds": 30
+}

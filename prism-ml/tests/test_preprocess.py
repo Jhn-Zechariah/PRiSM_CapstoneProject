@@ -33,6 +33,12 @@ def test_short_gap_is_interpolated(cfg):
 
 def test_sprinkler_minutes_from_logs():
     idx = pd.date_range("2026-10-01 00:00", periods=10, freq="1min", tz="UTC")
-    logs = pd.DataFrame({"timestamp": [pd.Timestamp("2026-10-01 00:02:30", tz="UTC")], "durationSec": [120]})
+    logs = pd.DataFrame({
+        "timestamp": [
+            pd.Timestamp("2026-10-01 00:02:30", tz="UTC"),
+            pd.Timestamp("2026-10-01 00:07:30", tz="UTC"),
+        ],
+        "durationSec": [120, 0],  # Failed attempt with no water applied.
+    })
     s = sprinkler_minutes(idx, logs, live_on=True)
     assert s.tolist() == [0, 0, 1, 1, 1, 0, 0, 0, 0, 1]

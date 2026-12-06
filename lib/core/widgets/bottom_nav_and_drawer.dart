@@ -1,11 +1,16 @@
 import 'dart:async';
 
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:curved_navigation_bar/curved_navigation_bar.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:material_symbols_icons/symbols.dart';
+import 'package:prism_app/core/services/account_cache_policy.dart';
 import 'package:prism_app/core/widgets/confirmation_box.dart';
+import 'package:prism_app/features/sprinkler/data/sprinkler_repository.dart';
+import 'package:prism_app/features/sprinkler/presentation/sprinkler_controller.dart';
+import 'package:prism_app/features/sprinkler/presentation/sprinkler_logs_page.dart';
 import 'package:prism_app/core/widgets/text.dart';
 import 'package:prism_app/core/widgets/theme_seting.dart';
 import 'package:prism_app/features/auth/presentation/pages/landing_page.dart';
@@ -43,11 +48,14 @@ class _AppNavState extends State<AppNav> {
   bool _showPigMeds = false;
   StreamSubscription<User?>? _authSubscription;
   String? _sensorAccessUid;
+  SprinklerController? _sprinklerController;
   int _sensorAccessRequest = 0;
 
   bool get _canAccessSensors =>
       _sensorAccessUid != null &&
       _sensorAccessUid == FirebaseAuth.instance.currentUser?.uid;
+
+  bool get _canAccessSprinklerHistory => _sprinklerController?.isActive == true;
 
   final List<Widget> _navItems = const [
     Icon(Symbols.savings, size: 30, color: Colors.white),
@@ -67,20 +75,55 @@ class _AppNavState extends State<AppNav> {
 
   Future<void> _refreshSensorAccess(User? user) async {
     final request = ++_sensorAccessRequest;
-    if (_sensorAccessUid != null) {
-      setState(() => _sensorAccessUid = null);
+    if (!mounted) return;
+    if ((_sensorAccessUid != null && _sensorAccessUid != user?.uid) ||
+        (_sprinklerController != null &&
+            _sprinklerController!.repository.uid != user?.uid)) {
+      _sprinklerController?.dispose();
+      setState(() {
+        _sensorAccessUid = null;
+        _sprinklerController = null;
+      });
     }
     if (user == null) return;
 
     try {
-      final token = await user.getIdTokenResult(true);
+      IdTokenResult token;
+      var verifiedOnline = true;
+      try {
+        token = await user.getIdTokenResult(true);
+      } on FirebaseAuthException catch (error) {
+        if (error.code != 'network-request-failed' ||
+            !AccountCachePolicy.allowsUid(user.uid)) {
+          rethrow;
+        }
+        verifiedOnline = false;
+        token = await user.getIdTokenResult();
+      }
       if (!mounted ||
           request != _sensorAccessRequest ||
           FirebaseAuth.instance.currentUser?.uid != user.uid) {
         return;
       }
       if (token.claims?['farm'] == true) {
-        setState(() => _sensorAccessUid = user.uid);
+        final controller = _sprinklerController ?? SprinklerController(
+          repository: SprinklerRepository(user.uid, FirebaseFirestore.instance),
+          readTelemetry: LiveSensorService.readRecommendationTelemetry,
+          telemetryUpdates: Listenable.merge([
+            LiveSensorService.recommendationTelemetry,
+            LiveSensorService.sensorStatus,
+          ]),
+        );
+        setState(() {
+          _sensorAccessUid = verifiedOnline ? user.uid : null;
+          _sprinklerController = controller;
+        });
+      } else if (token.claims?['farm'] != true && _sprinklerController != null) {
+        _sprinklerController?.dispose();
+        setState(() {
+          _sensorAccessUid = null;
+          _sprinklerController = null;
+        });
       }
     } catch (error) {
       debugPrint('Could not refresh sensor access: $error');
@@ -90,6 +133,7 @@ class _AppNavState extends State<AppNav> {
   @override
   void dispose() {
     _authSubscription?.cancel();
+    _sprinklerController?.dispose();
     super.dispose();
   }
 
@@ -100,18 +144,23 @@ class _AppNavState extends State<AppNav> {
   Widget build(BuildContext context) {
     final isDarkMode = Theme.of(context).brightness == Brightness.dark;
 
+    final sprinklerController = _canAccessSprinklerHistory ? _sprinklerController : null;
     final List<Widget> screens = [
       PigProfilesScreen(),
       _showHumidity
           ? HumidityMonitoring(
         onSwitchToTemperature: () => setState(() => _showHumidity = false),
+        sprinklerController: sprinklerController,
         // 🔹 These now read from sprinklerNotifier directly inside the screen
         // so no need to pass isActivated / onSprinklerChanged / onMaxChanged
       )
           : TemperatureMonitoring(
               onSwitchToHumidity: () => setState(() => _showHumidity = true),
+              sprinklerController: sprinklerController,
             ),
-      DashboardScreen(),
+      DashboardScreen(
+        sprinklerController: sprinklerController,
+      ),
       const FeedingRecordsPage(),
       _showPigMeds
           ? pig_meds(
@@ -227,6 +276,18 @@ class _AppNavState extends State<AppNav> {
                     }
                   : null,
             ),
+            if (_canAccessSprinklerHistory)
+              _drawerTile(Symbols.water_drop, 'Sprinkler Logs', () {
+                final controller = _sprinklerController;
+                if (controller == null || !controller.isActive) return;
+                Navigator.pop(context);
+                Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(
+                    builder: (_) => SprinklerLogsPage(controller: controller),
+                  ),
+                );
+              }),
             _drawerTile(Symbols.notifications_active, 'Notification', () {
               Navigator.pop(context);
               showDialog(
@@ -239,17 +300,18 @@ class _AppNavState extends State<AppNav> {
             _drawerTile(
               Icons.brightness_6,
               'Theme Settings',
-                  () async {
-                Navigator.pop(context);
+              () async {
+                final themeContext = context;
+                Navigator.pop(themeContext);
 
                 final prefs = await SharedPreferences.getInstance();
                 final savedThemeIndex = prefs.getInt('theme_mode') ?? 0;
                 final actualCurrentTheme =
                 ThemeMode.values[savedThemeIndex];
 
-                if (context.mounted) {
+                if (themeContext.mounted) {
                   showDialog(
-                    context: context,
+                    context: themeContext,
                     builder: (BuildContext context) => ThemeSettingsDialog(
                       currentTheme: actualCurrentTheme,
                       onThemeSelected: (selectedMode) {
@@ -263,6 +325,7 @@ class _AppNavState extends State<AppNav> {
             const Spacer(),
             const Divider(color: Colors.white24),
             _drawerTile(Icons.logout, 'Log Out', () async {
+              final authCubit = context.read<AuthCubit>();
               Navigator.pop(context); // close the drawer first
 
               // Same confirmation as the Log Out button on the profile page
@@ -277,7 +340,7 @@ class _AppNavState extends State<AppNav> {
               );
 
               if (shouldLogout == true && mounted) {
-                context.read<AuthCubit>().logout();
+                authCubit.logout();
               }
             }),
             const SizedBox(height: 20),

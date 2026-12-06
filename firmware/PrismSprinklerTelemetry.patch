@@ -1,0 +1,141 @@
+diff --git a/assets/esp32Code/esp32Code.txt b/assets/esp32Code/esp32Code.txt
+--- a/assets/esp32Code/esp32Code.txt
++++ b/assets/esp32Code/esp32Code.txt
+@@ -13,6 +13,8 @@
+ #include <time.h>
+ #include <HTTPClient.h>
+ #include <ArduinoJson.h>
+ #include <WebServer.h>
++#include "PrismSprinklerTelemetry.h"
++#include "PrismGoogleTrustRoots.h"
+ #include <SPI.h>  // [SD]
+ #include <SD.h>   // [SD]
+@@ -344,6 +346,7 @@
+ bool waterValid = true;
+-
+-// Sprinkler state
++
++// Sprinkler state
++PrismSprinklerTelemetry sprinklerTelemetry;
+ String lastActivatedTime = "--";  // shown in the app, e.g. "08:30 AM"
+ String lastActivatedDate = "--";  // shown in the app, e.g. "Oct 11"
+ unsigned long sprinklerOnEpoch = 0;
+@@ -1070,7 +1073,14 @@
+     lastSprinklerOn = true;
+     sprinklerOnMs = millis();
+     currentRunLimitMs = MAX_SPRINKLER_MS;
+-
++
++    const bool fresh = lastSensorRead && sprinklerOnMs - lastSensorRead <= 30000UL;
++    sprinklerTelemetry.started(
++        strcmp(source, "schedule") == 0, sprinklerOnMs,
++        fresh && currentAmbientTempValid ? lastAmbientTemp : NAN,
++        fresh && currentHumidityValid ? lastHumidity : NAN,
++        fresh && currentPigSurfaceTempValid ? lastPigSurfaceTemp : NAN);
++
+     // Save the local start time and date to show in the app
+     if (time(nullptr) > 100000) {
+       struct tm timeinfo;
+@@ -1099,8 +1109,12 @@
+     sprinklerOnEpoch = 0;
+-
+-    unsigned long ranSec = (millis() - sprinklerOnMs) / 1000UL;
+-    Serial.printf("[SPRINKLER] Run finished - lasted %lus\n", ranSec);
+-
++
++    const unsigned long stoppedAt = millis();
++    const bool fresh = lastSensorRead && stoppedAt - lastSensorRead <= 30000UL;
++    const unsigned long ranMs = stoppedAt - sprinklerOnMs;
++    sprinklerTelemetry.ended(source, ranMs, currentRunLimitMs,
++                             fresh && currentHumidityValid ? lastHumidity : NAN);
++    Serial.printf("[SPRINKLER] Run finished - lasted %lus\n", ranMs / 1000UL);
++
+     currentRunLimitMs = MAX_SPRINKLER_MS;
+     return true;
+   }
+@@ -1232,7 +1246,8 @@
+   json += "\"lastActivated\":\"" + lastActivatedTime + "\",";
+   json += "\"date\":\"" + lastActivatedDate + "\",";
+   json += "\"duration\":\"" + durationStr + "\",";
+-
++  sprinklerTelemetry.appendLive(json, false, lastSprinklerOn, currentRunLimitMs);
++
+   // 64 thermal pixels (row by row, 8x8) for the heatmap
+   json += "\"thermalValid\":" + String(thermalValid ? "true" : "false") + ",";
+   json += "\"thermalPixels\":[";
+@@ -1301,5 +1316,7 @@
+   body += "\"ip\":{\"stringValue\":\"" + WiFi.localIP().toString() + "\"},";
+-
++
++  sprinklerTelemetry.appendLive(body, true, lastSprinklerOn, currentRunLimitMs);
++
+   // The 64 thermal pixels go in the same document, so they cost no extra write.
+   body += "\"thermalPixels\":{\"arrayValue\":{\"values\":[";
+   for (int i = 0; i < AMG88xx_PIXEL_ARRAY_SIZE; i++) {
+@@ -1915,7 +1932,8 @@
+   Serial.printf("[BOOT] Reset reason: %d (1=power-on, 3=software, 4=panic/crash, 5-7=watchdog, 15=brownout)\n",
+                 (int)esp_reset_reason());
+   Serial.println("[BOOT] Relays set to OFF");
+-
++  sprinklerTelemetry.begin();
++
+   // Ultrasonic sensor
+   pinMode(TRIG_PIN, OUTPUT);
+   pinMode(ECHO_PIN, INPUT);
+@@ -2127,6 +2145,10 @@
+                 lastHumidity,
+                 rangeStatus(lastHumidity, currentHumidityValid, PIG_HUM_LOW_NORMAL, PIG_HUM_HIGH_NORMAL).c_str());
+-
++
++  if (currentHumidityValid) {
++    sprinklerTelemetry.observeDryingHumidity(lastHumidity, currentSlot);
++  }
++
+   // Upload. The safety check and the web server are called around the push
+   // because the push can take several seconds.
+   if (WiFi.status() == WL_CONNECTED) {
+@@ -2146,5 +2168,28 @@
+ // Runs forever.
+-void loop() {
+-  unsigned long nowMs = millis();
+-
++int uploadSprinklerRun(const String& id, const String& body) {
++  const int auth = ensureIdToken();
++  if (auth != 200) return auth;
++
++  String url = "https://firestore.googleapis.com/v1/projects/";
++  url += FIREBASE_PROJECT_ID;
++  url += "/databases/(default)/documents/sprinkler_logs?documentId=";
++  url += id;
++
++  WiFiClientSecure client;
++  client.setCACert(prismGoogleTrustRoots);
++  HTTPClient http;
++  http.setConnectTimeout(1600);
++  http.setTimeout(1800);
++  if (!http.begin(client, url)) return -1;
++  http.addHeader("Content-Type", "application/json");
++  addAuthHeader(http);
++  const int code = http.POST(body);
++  noteFirestoreResult(code);
++  http.end();
++  return code;
++}
++
++void loop() {
++  unsigned long nowMs = millis();
++
+   // Track the longest time the loop was stuck (shown in the heartbeat)
+@@ -2212,8 +2257,12 @@
+       sprinklerPollDue = false;
+       server.handleClient();
+       pollSprinklerCommand();
+       enforceSprinklerSafety();
+       server.handleClient();
+     }
+   }
++
++  if (!lastSprinklerOn && WiFi.status() == WL_CONNECTED) {
++    sprinklerTelemetry.flush(uploadSprinklerRun);
++  }
+ }

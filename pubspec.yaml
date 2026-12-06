@@ -57,6 +57,7 @@ flutter:
   uses-material-design: true
 
   assets:
+    - functions/sprinkler_policy.json
     - assets/logo_light.svg
     - assets/logo_dark.svg
     - assets/google.svg

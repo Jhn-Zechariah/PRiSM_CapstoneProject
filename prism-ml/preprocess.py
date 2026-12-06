@@ -40,8 +40,9 @@ def sprinkler_minutes(index: pd.DatetimeIndex, logs: pd.DataFrame | None,
         bin_start = pd.DatetimeIndex(index).as_unit("ns").asi8
         bin_end = bin_start + pd.Timedelta("1min").value
         for s, e in zip(starts.dt.as_unit("ns").array.asi8, ends.dt.as_unit("ns").array.asi8):
-            # minute bin [b, b+1min) overlaps run [s, e)
-            out.iloc[(bin_start < e) & (bin_end > s)] = 1
+            # Failed operations and unknown durations have no measured run time.
+            if e > s:
+                out.iloc[(bin_start < e) & (bin_end > s)] = 1
     if live_on and len(index):
         out.iloc[-1] = 1
     return out

@@ -1,5 +1,5 @@
 const { onSchedule } = require("firebase-functions/v2/scheduler");
-const { onDocumentWritten } = require("firebase-functions/v2/firestore");
+const { onDocumentWritten, onDocumentCreated } = require("firebase-functions/v2/firestore");
 const { logger } = require("firebase-functions");
 // Modular Admin SDK imports (the namespaced getAuth()/getFirestore()
 // API was removed in firebase-admin v14).
@@ -7,7 +7,13 @@ const { initializeApp } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
 const { FieldValue, getFirestore, Timestamp } = require("firebase-admin/firestore");
 const { getMessaging } = require("firebase-admin/messaging");
+const { recordCompletion, observeTelemetry } = require("./sprinkler_reassessment");
 initializeApp();
+
+exports.onSprinklerLogCreated = onDocumentCreated(
+    { document: "sprinkler_logs/{runId}", retry: true },
+    (event) => recordCompletion(getFirestore(), event.data)
+);
 
 async function safeSend(userId, payload) {
     const account = getFirestore().collection("admins").doc(userId);
@@ -820,6 +826,14 @@ exports.onLiveSensorUpdate = onDocumentWritten(
                 // Another live reading will retry while the sprinkler is still running.
                 logger.error("Failed to request sprinkler low-water shutoff", error);
             }
+        }
+
+        // Reuse this invocation for the countdown. A reassessment error must
+        // leave the existing notification checks able to run.
+        try {
+            await observeTelemetry(firestore, event.data);
+        } catch (error) {
+            logger.error("Failed to update sprinkler reassessment", error);
         }
 
         // Field names as written by the ESP32 firmware. A reading flagged
