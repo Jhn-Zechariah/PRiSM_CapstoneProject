@@ -10,9 +10,9 @@
     "severe": 84
   },
   "surfaceCelsius": {
-    "normal": 30,
-    "elevated": 35,
-    "high": 36,
+    "normal": 32,
+    "elevated": 36,
+    "high": 37,
     "veryHigh": 38
   },
   "sprayMinutes": {

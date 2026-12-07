@@ -12,12 +12,10 @@ class SprinklerRead<T> {
 
 class SprinklerRepository {
   SprinklerRepository(this.uid, FirebaseFirestore firestore)
-    : _firestore = firestore,
-      _logs = firestore.collection('sprinkler_logs'),
+    : _logs = firestore.collection('sprinkler_logs'),
       _cycle = firestore.doc('sprinkler_state/reassessment');
 
   final String uid;
-  final FirebaseFirestore _firestore;
   final CollectionReference<Map<String, dynamic>> _logs;
   final DocumentReference<Map<String, dynamic>> _cycle;
 
@@ -68,32 +66,6 @@ class SprinklerRepository {
             )
           : null;
       return SprinklerRead(records, fromCache: cached);
-    });
-  }
-
-  Future<void> confirmDry(
-    String runId,
-    DateTime deadline,
-    bool Function() stillApplies,
-  ) async {
-    AccountCachePolicy.checkSession(uid);
-    await _firestore.runTransaction((transaction) async {
-      AccountCachePolicy.checkSession(uid);
-      final snapshot = await transaction.get(_cycle);
-      final current = decodeCycle(snapshot.data());
-      if (!stillApplies() ||
-          current.runId != runId ||
-          current.reassessAt != deadline ||
-          current.isPending) {
-        throw StateError(
-          'The sprinkler cycle changed. Check the latest recommendation.',
-        );
-      }
-      if (!current.confirmedDry) {
-        transaction.update(_cycle, {
-          'dryConfirmedAt': FieldValue.serverTimestamp(),
-        });
-      }
     });
   }
 }
@@ -188,7 +160,6 @@ DryingCycle decodeCycle(Map<String, dynamic>? data) => DryingCycle(
   observedOffAt: sprinklerTimestamp(data?['observedOffAt']),
   intervalMinutes: _nonnegativeInt(data?['intervalMinutes']),
   reassessAt: sprinklerTimestamp(data?['reassessAt']),
-  dryConfirmedAt: sprinklerTimestamp(data?['dryConfirmedAt']),
   pendingRunId: _text(data?['pendingRunId']),
   unloggedAt: sprinklerTimestamp(data?['unloggedAt']),
 );

@@ -45,7 +45,6 @@ class SprinklerController extends ChangeNotifier {
   bool policyError = false;
   bool _disposed = false;
   int _subscriptionVersion = 0;
-  bool savingDryness = false;
 
   bool get historyIsCurrent => _cycleCurrent && _recentCurrent;
   bool get isActive => !_disposed && repository.isCurrentAccount;
@@ -175,33 +174,6 @@ class SprinklerController extends ChangeNotifier {
       );
     }
     notifyListeners();
-  }
-
-  Future<void> confirmDry() async {
-    if (!isActive || savingDryness) return;
-    _refresh();
-    final deadline = cycle.reassessAt;
-    final runId = cycle.runId;
-    if (advice?.action != AdviceAction.checkDryness ||
-        deadline == null ||
-        runId == null) {
-      return;
-    }
-
-    savingDryness = true;
-    notifyListeners();
-    try {
-      await repository.confirmDry(runId, deadline, () {
-        _refresh();
-        return isActive &&
-            advice?.action == AdviceAction.checkDryness &&
-            cycle.runId == runId &&
-            cycle.reassessAt == deadline;
-      });
-    } finally {
-      savingDryness = false;
-      _refresh();
-    }
   }
 
   @override

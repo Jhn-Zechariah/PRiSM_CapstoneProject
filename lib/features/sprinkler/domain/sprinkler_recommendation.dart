@@ -10,12 +10,9 @@ enum AdviceAction {
   none,
   recovered,
   monitor,
-  assessCooling,
   spray,
   spraying,
   wait,
-  checkDryness,
-  ventilation,
   inspect,
   unavailable,
   previewDisabled,
@@ -220,7 +217,6 @@ class DryingCycle {
     this.observedOffAt,
     this.intervalMinutes,
     this.reassessAt,
-    this.dryConfirmedAt,
     this.pendingRunId,
     this.unloggedAt,
   });
@@ -230,18 +226,12 @@ class DryingCycle {
   final DateTime? observedOffAt;
   final int? intervalMinutes;
   final DateTime? reassessAt;
-  final DateTime? dryConfirmedAt;
   final String? pendingRunId;
   final DateTime? unloggedAt;
 
   DateTime? get dryingStartedAt => completedAt ?? observedOffAt;
 
   bool get isPending => pendingRunId != null || unloggedAt != null;
-
-  bool get confirmedDry =>
-      reassessAt != null &&
-      dryConfirmedAt != null &&
-      !dryConfirmedAt!.isBefore(reassessAt!);
 }
 
 class SprinklerAdvice {
@@ -264,6 +254,7 @@ class SprinklerAdvice {
     this.isRunning = false,
     this.minimumSprayMinutes,
     this.maximumSprayMinutes,
+    this.inspectionWarning,
   });
 
   final AdviceAction action;
@@ -284,6 +275,7 @@ class SprinklerAdvice {
   final bool isRunning;
   final int? minimumSprayMinutes;
   final int? maximumSprayMinutes;
+  final String? inspectionWarning;
 }
 
 SprinklerAdvice evaluateSprinkler({
@@ -382,6 +374,10 @@ SprinklerAdvice evaluateSprinkler({
     HeatRisk.moderate || HeatRisk.severe => 'Hot Environment',
   };
 
+  final inspectionWarning = risk == HeatRisk.severe
+      ? 'Check the pigs promptly. Seek animal health assistance if they show signs of distress.'
+      : null;
+
   SprinklerAdvice advice(
     AdviceAction action,
     String title,
@@ -410,6 +406,7 @@ SprinklerAdvice evaluateSprinkler({
     isRunning: isRunning,
     minimumSprayMinutes: minimum,
     maximumSprayMinutes: maximum,
+    inspectionWarning: action == AdviceAction.inspect ? null : inspectionWarning,
   );
 
   if (surface == SurfaceCondition.low ||
@@ -420,15 +417,6 @@ SprinklerAdvice evaluateSprinkler({
       'Check Your Pig',
       'Verify the unusual surface reading and inspect your pig. Seek animal health assistance if it shows signs of distress.',
       conditionOverride: 'Unusual Surface Temperature',
-    );
-  }
-  if (risk == HeatRisk.severe && surface != null) {
-    return advice(
-      AdviceAction.inspect,
-      'Check Your Pig',
-      surface == SurfaceCondition.normal
-          ? 'The pen is very hot. Inspect your pig and assess whether cooling is needed. Seek animal health assistance if it shows signs of distress.'
-          : 'The pen and the pig’s surface are hot. Inspect your pig promptly and assess cooling. Seek animal health assistance if it shows signs of distress.',
     );
   }
   if (isRunning) {
@@ -464,15 +452,14 @@ SprinklerAdvice evaluateSprinkler({
     );
   }
 
-  final explicitCooling = switch ((risk!, surface!)) {
-    (HeatRisk.mild, SurfaceCondition.elevated) ||
-    (HeatRisk.moderate, SurfaceCondition.elevated) ||
-    (HeatRisk.moderate, SurfaceCondition.high) => true,
+  final recommendSprinkling = switch ((risk!, surface!)) {
+    (
+      HeatRisk.mild || HeatRisk.moderate || HeatRisk.severe,
+      SurfaceCondition.elevated || SurfaceCondition.high,
+    ) => true,
     _ => false,
   };
-  final assessCooling =
-      risk == HeatRisk.mild && surface == SurfaceCondition.high;
-  if (explicitCooling || assessCooling) {
+  if (recommendSprinkling) {
     if (runPending || (cycle.runId != null && displayedDeadline == null)) {
       return advice(
         AdviceAction.unavailable,
@@ -495,22 +482,6 @@ SprinklerAdvice evaluateSprinkler({
         conditionOverride: 'Data Unavailable',
       );
     }
-    if (cycle.runId != null && !cycle.confirmedDry) {
-      return advice(
-        AdviceAction.checkDryness,
-        'Check Before Sprinkling',
-        'Cooling may still be needed. Confirm that the pig is dry before sprinkling again.',
-      );
-    }
-    if (assessCooling) {
-      return advice(
-        highHumidity ? AdviceAction.ventilation : AdviceAction.assessCooling,
-        highHumidity ? 'Check Ventilation' : 'Assess Cooling Needs',
-        highHumidity
-            ? 'High humidity may slow drying. Check airflow and inspect your pig before deciding on cooling.'
-            : 'The pig’s surface is warm. Check for discomfort and assess airflow and cooling.',
-      );
-    }
     if (telemetry?.waterTooLow == true) {
       return advice(
         AdviceAction.monitor,
@@ -518,21 +489,19 @@ SprinklerAdvice evaluateSprinkler({
         'The water level is too low to start the sprinkler. Check the tank and monitor your pig.',
       );
     }
-    final short = policy.sprayMinutes['short']!;
-    final long = surface == SurfaceCondition.high
-        ? policy.sprayMinutes['long']!
-        : short;
-    return advice(
-      highHumidity ? AdviceAction.ventilation : AdviceAction.spray,
-      highHumidity ? 'Check Ventilation' : 'Sprinkling Recommended',
-      highHumidity
-          ? 'High humidity may slow drying. Check airflow before considering the suggested cooling cycle.'
-          : risk == HeatRisk.mild
-          ? 'If the pig shows signs of being too warm, a short cooling cycle may help.'
-          : 'The pen and the pig’s surface are warm. A short cooling cycle may help.',
-      minimum: short,
-      maximum: long,
-    );
+    if (!highHumidity) {
+      final short = policy.sprayMinutes['short']!;
+      final long = risk != HeatRisk.mild && surface == SurfaceCondition.high
+          ? policy.sprayMinutes['long']!
+          : short;
+      return advice(
+        AdviceAction.spray,
+        'Sprinkling Recommended',
+        'The current readings support a short cooling cycle. Use the suggested duration when the pigs are dry.',
+        minimum: short,
+        maximum: long,
+      );
+    }
   }
 
   if (risk == HeatRisk.normal && surface == SurfaceCondition.normal) {
@@ -550,20 +519,13 @@ SprinklerAdvice evaluateSprinkler({
       conditionOverride: recovered ? 'Recovered' : null,
     );
   }
-  if ((highHumidity && risk != HeatRisk.normal) || risk == HeatRisk.moderate) {
-    return advice(
-      AdviceAction.ventilation,
-      'Check Ventilation',
-      highHumidity
-          ? 'High humidity may slow drying. Check that air is moving through the pen.'
-          : 'The pen is hot. Monitor your pig closely and check airflow.',
-    );
-  }
   return advice(
     AdviceAction.monitor,
     'Continue Monitoring',
     risk == HeatRisk.normal
-        ? 'The surface reading is higher than usual. Verify the reading and monitor your pig.'
-        : 'The environment is getting warmer. Monitor your pig for signs of discomfort.',
+        ? 'Keep the sprinkler off for now. Verify the surface reading and watch the pigs for discomfort.'
+        : highHumidity
+        ? 'Keep the sprinkler off for now. High humidity can slow drying. If heat risk rises, sprinkling may be needed.'
+        : 'Keep the sprinkler off for now and recheck conditions. If heat risk rises, sprinkling may be needed.',
   );
 }

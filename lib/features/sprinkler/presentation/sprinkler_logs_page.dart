@@ -23,7 +23,6 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
   static const _pageSize = 50;
   late DateTime _today;
   DateTime? _dateFilter;
-  ActivationMode? _mode;
   int _limit = _pageSize;
   bool _moreAvailable = false;
   bool _offline = false;
@@ -190,15 +189,14 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
     final advice = _controller.advice;
     final rangeEnd = _dateFilter?.add(const Duration(days: 1));
     final recentRuns = _history;
-    final filtered = [
+    final runs = [
       if (active != null &&
           recentRuns?.any((record) => record.id == active.id) != true &&
-          (_mode == null || _mode == active.mode) &&
           (_dateFilter == null ||
               (!active.recordedAt.isBefore(_dateFilter!) &&
                   active.recordedAt.isBefore(rangeEnd!))))
         active,
-      ...?recentRuns?.where((record) => _mode == null || record.mode == _mode),
+      ...?recentRuns,
     ];
     final offline = _offline || _summaryOffline || _controller.cycleOffline;
     final failed = _historyError || _summaryError || _controller.cycleError;
@@ -283,64 +281,25 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                         style: theme.textTheme.titleMedium,
                       ),
                       const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          InputChip(
-                            avatar: const Icon(
-                              Symbols.calendar_month,
-                              size: 18,
-                            ),
-                            label: Text(
-                              _dateFilter == null
-                                  ? 'Filter by date'
-                                  : DateFormat.yMMMd().format(
-                                      sprinklerFarmTime(_dateFilter!),
-                                    ),
-                            ),
-                            onPressed: _chooseDate,
-                            onDeleted: _dateFilter == null
-                                ? null
-                                : () => _setDate(null),
+                      Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: InputChip(
+                          avatar: const Icon(Symbols.calendar_month, size: 18),
+                          label: Text(
+                            _dateFilter == null
+                                ? 'Filter by date'
+                                : DateFormat.yMMMd().format(
+                                    sprinklerFarmTime(_dateFilter!),
+                                  ),
                           ),
-                          PopupMenuButton<ActivationMode>(
-                            initialValue: _mode ?? ActivationMode.unknown,
-                            onSelected: (value) {
-                              setState(
-                                () => _mode = value == ActivationMode.unknown
-                                    ? null
-                                    : value,
-                              );
-                            },
-                            itemBuilder: (_) => const [
-                              PopupMenuItem(
-                                value: ActivationMode.unknown,
-                                child: Text('All modes'),
-                              ),
-                              PopupMenuItem(
-                                value: ActivationMode.manual,
-                                child: Text('Manual'),
-                              ),
-                              PopupMenuItem(
-                                value: ActivationMode.automatic,
-                                child: Text('Automatic'),
-                              ),
-                            ],
-                            child: Chip(
-                              avatar: const Icon(Symbols.filter_list, size: 18),
-                              label: Text(
-                                _mode == null
-                                    ? 'All modes'
-                                    : _modeLabel(_mode!),
-                              ),
-                            ),
-                          ),
-                        ],
+                          onPressed: _chooseDate,
+                          onDeleted: _dateFilter == null
+                              ? null
+                              : () => _setDate(null),
+                        ),
                       ),
                       const SizedBox(height: 8),
-                      if (filtered.isEmpty)
+                      if (runs.isEmpty)
                         if (recentRuns == null && !offline && !failed)
                           const LinearProgressIndicator()
                         else
@@ -349,10 +308,12 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                             child: Text(
                               offline || failed
                                   ? 'Sprinkler records are unavailable.'
-                                  : 'No sprinkler records match these filters.',
+                                  : _dateFilter == null
+                                  ? 'No sprinkler records yet.'
+                                  : 'No sprinkler records for this date.',
                             ),
                           ),
-                      ...filtered.map(_runTile),
+                      ...runs.map(_runTile),
                       if (_moreAvailable)
                         Center(
                           child: TextButton(
@@ -396,8 +357,7 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
     child: ListTile(
       leading: const Icon(Symbols.water_drop),
       title: Text(
-        '${DateFormat.yMMMd().format(sprinklerFarmTime(run.recordedAt))}'
-        ' · ${_modeLabel(run.mode)}',
+        DateFormat.yMMMd().format(sprinklerFarmTime(run.recordedAt)),
       ),
       subtitle: Text(
         '${_statusLabel(run.status)}'
@@ -426,7 +386,6 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
         'OFF observed · ${formatSprinklerTime(run.observedOffAt, date: true)}'
       else
         'End · ${formatSprinklerTime(run.completedAt, date: true)}',
-      'Mode · ${_modeLabel(run.mode)}',
       'Status · ${_statusLabel(run.status)}',
       if (run.duration != null)
         'Actual duration · ${formatSprinklerDuration(run.duration!)}',
@@ -439,7 +398,6 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
       if (thi != null) 'THI at start · ${thi.toStringAsFixed(1)}',
       if (risk != null)
         'Environmental risk at start · ${sprinklerRiskLabel(risk)} (evaluation)',
-      if (run.reason != null) 'Activation reason · ${run.reason}',
       if (run.stopReason != null) 'Stop reason · ${run.stopReason}',
       if (SprinklerController.guidanceEnabled && run.intervalMinutes != null)
         'Reassessment interval · ${run.intervalMinutes} min',
@@ -474,12 +432,6 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
     );
   }
 }
-
-String _modeLabel(ActivationMode mode) => switch (mode) {
-  ActivationMode.manual => 'Manual',
-  ActivationMode.automatic => 'Automatic',
-  ActivationMode.unknown => 'Mode unavailable',
-};
 
 String _statusLabel(RunStatus status) => switch (status) {
   RunStatus.completed => 'Completed',
