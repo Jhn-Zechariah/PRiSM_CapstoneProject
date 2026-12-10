@@ -11,6 +11,7 @@ import 'package:prism_app/firebase_options.dart';
 import 'package:prism_app/core/widgets/splash_screen.dart';
 import 'package:prism_app/core/theme/app_theme.dart';
 import 'core/services/notification_services.dart';
+import 'features/app_update/app_update_prompt.dart';
 import 'features/feeding/data/firestore_feeding_record_repo.dart';
 import 'features/feeding/presentation/cubits/feeding_history_cubit.dart';
 import 'features/feeding/presentation/cubits/feeding_record_cubit.dart';
@@ -67,6 +68,7 @@ class MyApp extends StatefulWidget {
 
 class _MyAppState extends State<MyApp> {
   late ThemeMode _themeMode; // 🔹 Changed to late so we can set it in initState
+  final _navigatorKey = GlobalKey<NavigatorState>();
   final pigRepo = FirebasePigRepo();
   final feedingRepo = FirestoreFeedingRecordRepo();
 
@@ -130,6 +132,11 @@ class _MyAppState extends State<MyApp> {
           theme: AppTheme.lightTheme,
           darkTheme: AppTheme.darkTheme,
           themeMode: _themeMode,
+          navigatorKey: _navigatorKey,
+          builder: (context, child) => AppUpdatePrompt(
+            navigatorKey: _navigatorKey,
+            child: child!,
+          ),
           home: SplashScreen(onThemeToggle: updateTheme),
         ),
       ),

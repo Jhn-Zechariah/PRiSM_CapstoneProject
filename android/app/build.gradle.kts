@@ -1,4 +1,5 @@
 import java.io.FileInputStream
+import java.util.Base64
 import java.util.Properties
 
 plugins {
@@ -27,6 +28,13 @@ if (!hasReleaseKeystore &&
             "Copy android/key.properties.example to android/key.properties and fill it in."
     )
 }
+
+// Flutter forwards --dart-define values to Gradle as comma-separated Base64 entries.
+val dartDefines = providers.gradleProperty("dart-defines").orNull.orEmpty()
+    .split(',')
+    .filter { it.isNotEmpty() }
+    .map { Base64.getDecoder().decode(it).toString(Charsets.UTF_8) }
+val githubUpdatesEnabled = dartDefines.any { it.startsWith("PRISM_UPDATE_MANIFEST_URL=https://") }
 
 android {
     namespace = "com.codeVibers.prism_app"
@@ -72,6 +80,15 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        buildConfigField("boolean", "GITHUB_UPDATES_ENABLED", "false")
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    if (githubUpdatesEnabled) {
+        sourceSets.getByName("release").manifest.srcFile("src/githubUpdate/AndroidManifest.xml")
     }
 
     buildTypes {
@@ -79,6 +96,7 @@ android {
             applicationIdSuffix = ".debug"
         }
         release {
+            buildConfigField("boolean", "GITHUB_UPDATES_ENABLED", githubUpdatesEnabled.toString())
             if (hasReleaseKeystore) {
                 signingConfig = signingConfigs.getByName("release")
             }
