@@ -46,7 +46,7 @@ function telemetry(data, updateTime) {
 function confirmedRun(id, data, createdMs) {
     const startedMs = toMillis(data.timestamp);
     const status = data.status;
-    if (startedMs === null || startedMs > createdMs + clockToleranceMs) return null;
+    if (id.startsWith("observed_") || startedMs === null || startedMs > createdMs + clockToleranceMs) return null;
     if (data.schemaVersion === 2) {
         if (status !== "completed" && status !== "interrupted") return null;
         const end = toMillis(data.endedAt);
@@ -54,8 +54,9 @@ function confirmedRun(id, data, createdMs) {
             ? end : null;
         return { id, startedMs, endedMs, minutes: humidityMinutes(data.completionHumidity) };
     }
-    if (status === "observed" || status === "failed" || !Number.isSafeInteger(data.durationSec) || data.durationSec <= 0) return null;
-    const end = startedMs + data.durationSec * 1000;
+    if (status === "observed" || status === "failed" || !Number.isSafeInteger(data.durationSec) || data.durationSec < 0) return null;
+    const end = toMillis(data.endedAt) ?? (data.durationSec > 0 ? startedMs + data.durationSec * 1000 : null);
+    if (end === null || end < startedMs) return null;
     return { id, startedMs, endedMs: end <= createdMs + clockToleranceMs ? end : null, minutes: null };
 }
 
@@ -66,7 +67,7 @@ function minutesObservedDuringDrying(sample, endedMs) {
     return Math.max(candidate(sample.minutes, sample.sampleMs), candidate(sample.peakMinutes, sample.peakMs));
 }
 
-function historyFields(endedMs, minutes) {
+function cycleTiming(endedMs, minutes) {
     return {
         intervalMinutes: minutes,
         reassessAt: endedMs === null || minutes === null
@@ -95,7 +96,7 @@ function completeCycle(current, run, live) {
         startedAt: Timestamp.fromMillis(run.startedMs),
         completedAt: run.endedMs === null ? null : Timestamp.fromMillis(run.endedMs),
         observedOffAt: null,
-        ...historyFields(run.endedMs, minutes),
+        ...cycleTiming(run.endedMs, minutes),
         dryConfirmedAt: null,
         ...(pendingMatches || pendingIsOlder ? { pendingRunId: null, pendingMinutes: null } : {}),
         ...(lastUnlogged !== null && run.endedMs !== null &&
@@ -123,7 +124,7 @@ function changesFromTelemetry(current, before, sample) {
                 startedAt: null,
                 completedAt: null,
                 observedOffAt,
-                ...historyFields(observedMs, sample.minutes ?? maxMinutes),
+                ...cycleTiming(observedMs, sample.minutes ?? maxMinutes),
                 unloggedAt: lastOn !== null && lastOn > observedMs ? current.unloggedAt : null,
                 dryConfirmedAt: null,
             };
@@ -131,7 +132,9 @@ function changesFromTelemetry(current, before, sample) {
         // A known ON with a missing or stale OFF edge cannot establish a stop time.
         const onMs = sample.on ? observedMs : before.on === true && !before.reportsRunLogs &&
             before.runId === null && before.sampleMs !== null ? before.observedMs : null;
-        if (onMs !== null && onMs > (lastStop ?? 0) && onMs > (lastOn ?? 0)) {
+        const continuingOn = sample.on && before.on === true && before.sampleMs !== null &&
+            lastOn !== null && lastOn > (lastStop ?? 0);
+        if (!continuingOn && onMs !== null && onMs > (lastStop ?? 0) && onMs > (lastOn ?? 0)) {
             return { unloggedAt: Timestamp.fromMillis(onMs), dryConfirmedAt: null };
         }
     } else if (sample.runId !== null && sample.runId !== current.runId) {
@@ -163,7 +166,7 @@ function changesFromTelemetry(current, before, sample) {
     );
     if (observedMinutes <= current.intervalMinutes) return null;
 
-    return { ...historyFields(endedMs, observedMinutes), dryConfirmedAt: null };
+    return { ...cycleTiming(endedMs, observedMinutes), dryConfirmedAt: null };
 }
 
 const stateRef = (db) => db.doc("sprinkler_state/reassessment");
@@ -179,10 +182,6 @@ async function recordCompletion(db, snapshot) {
         const next = completeCycle(state.data() || {}, run, telemetry(live.data(), live.updateTime));
         if (!next) return;
         transaction.set(state.ref, next, { merge: true });
-        transaction.update(snapshot.ref, {
-            intervalMinutes: next.intervalMinutes,
-            reassessAt: next.reassessAt,
-        });
     });
 }
 
@@ -201,25 +200,22 @@ async function observeTelemetry(db, change) {
         const current = state.data() || {};
         const patch = changesFromTelemetry(current, before, after);
         if (!patch) return;
-        const logRef = patch.reassessAt ? db.doc("sprinkler_logs/" + (patch.runId ?? current.runId)) : null;
-        const log = logRef ? await transaction.get(logRef) : null;
-        if (patch.observedOffAt && log?.exists) return;
-
-        transaction.set(state.ref, patch, { merge: true });
         if (patch.observedOffAt) {
+            const logRef = db.doc("sprinkler_logs/" + patch.runId);
+            if ((await transaction.get(logRef)).exists) return;
+            const endedMs = patch.observedOffAt.toMillis();
+            const firstOnMs = toMillis(current.unloggedAt);
+            const startedMs = firstOnMs !== null &&
+                firstOnMs > (toMillis(current.completedAt) ?? toMillis(current.observedOffAt) ?? 0) &&
+                firstOnMs <= before.observedMs
+                ? firstOnMs : before.observedMs;
             transaction.create(logRef, {
-                timestamp: patch.observedOffAt,
-                observedOffAt: patch.observedOffAt,
-                status: "observed",
-                intervalMinutes: patch.intervalMinutes,
-                reassessAt: patch.reassessAt,
-            });
-        } else if (log?.exists) {
-            transaction.update(log.ref, {
-                intervalMinutes: patch.intervalMinutes,
-                reassessAt: patch.reassessAt,
+                timestamp: Timestamp.fromMillis(startedMs),
+                endedAt: patch.observedOffAt,
+                durationSec: Math.floor((endedMs - startedMs) / 1000),
             });
         }
+        transaction.set(state.ref, patch, { merge: true });
     });
 }
 

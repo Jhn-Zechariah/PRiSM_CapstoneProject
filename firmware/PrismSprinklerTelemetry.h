@@ -152,6 +152,11 @@ class PrismSprinklerTelemetry {
 
       const String id = row["id"].as<String>();
       const String body = firestoreFields(row);
+      if (body.isEmpty()) {
+        // Both timestamps are required to publish a completed run.
+        store_.remove(key);
+        continue;
+      }
       const int result = upload(id, body);
       if (result == 200 || result == 201 || result == 409) {
         // With a deterministic document ID, a 409 is a successful replay.
@@ -260,21 +265,17 @@ class PrismSprinklerTelemetry {
   }
 
   static String firestoreFields(const StaticJsonDocument<640>& row) {
-    StaticJsonDocument<1024> wrapped;
-    JsonObject fields = wrapped.createNestedObject("fields");
     const long start = row["started"] | 0L;
     const long end = row["ended"] | 0L;
-    fields["schemaVersion"]["integerValue"] = 2;
-    fields["timestamp"]["timestampValue"] = timestamp(start > 0 ? start : end > 0 ? end : clockEpoch());
-    fields["startConfirmed"]["booleanValue"] = start > 0;
-    if (end > 0) fields["endedAt"]["timestampValue"] = timestamp(end);
-    if (row.containsKey("durationSec")) fields["durationSec"]["integerValue"] = row["durationSec"].as<unsigned long>();
-    for (const char* name : {"type", "status", "reason", "stopReason"}) {
-      if (row.containsKey(name)) fields[name]["stringValue"] = row[name];
-    }
-    for (const char* name : {"ambientTemp", "ambientHumidity", "pigBodyTemp", "completionHumidity"}) {
-      if (row.containsKey(name)) fields[name]["doubleValue"] = row[name];
-    }
+    if (start <= 0 || end < start || !row.containsKey("durationSec")) return String();
+    const unsigned long seconds = row["durationSec"].as<unsigned long>();
+    if (seconds > 86400UL) return String();
+
+    StaticJsonDocument<384> wrapped;
+    JsonObject fields = wrapped.createNestedObject("fields");
+    fields["timestamp"]["timestampValue"] = timestamp(start);
+    fields["endedAt"]["timestampValue"] = timestamp(end);
+    fields["durationSec"]["integerValue"] = String(seconds);
     String body;
     serializeJson(wrapped, body);
     return body;

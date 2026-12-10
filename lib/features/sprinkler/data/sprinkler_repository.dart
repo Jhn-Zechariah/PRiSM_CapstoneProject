@@ -168,6 +168,21 @@ SprinklerRun? decodeRun(String id, Map<String, dynamic> data) {
   final timestamp = sprinklerTimestamp(data['timestamp']);
   if (timestamp == null) return null;
   final seconds = _nonnegativeInt(data['durationSec']);
+  final endedAt = sprinklerTimestamp(data['endedAt']);
+  if (endedAt != null && seconds != null && data['status'] == null &&
+      data['schemaVersion'] == null && !endedAt.isBefore(timestamp)) {
+    final observed = id.startsWith('observed_');
+    return SprinklerRun(
+      id: id,
+      recordedAt: timestamp,
+      startedAt: timestamp,
+      completedAt: observed ? null : endedAt,
+      observedOffAt: observed ? endedAt : null,
+      duration: Duration(seconds: seconds),
+      mode: ActivationMode.unknown,
+      status: observed ? RunStatus.observed : RunStatus.completed,
+    );
+  }
   final enhanced = data['schemaVersion'] == 2;
   final status = switch (data['status']) {
     'completed' => RunStatus.completed,
@@ -207,8 +222,6 @@ SprinklerRun? decodeRun(String id, Map<String, dynamic> data) {
     reason: _text(data['reason']),
     stopReason: _text(data['stopReason']),
     measurements: SprinklerMeasurements.fromFields(data),
-    intervalMinutes: _nonnegativeInt(data['intervalMinutes']),
-    reassessAt: sprinklerTimestamp(data['reassessAt']),
   );
 }
 
