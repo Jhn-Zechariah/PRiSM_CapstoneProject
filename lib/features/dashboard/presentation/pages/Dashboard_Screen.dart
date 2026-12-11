@@ -1541,7 +1541,7 @@ class _DashboardScreenState extends State<DashboardScreen>
       _onLiveDataChanged();
     }
 
-    _fetchMLInsights();
+    if (!_mlLoading) _fetchMLInsights();
     // _loadGraphData(); // Temperature sensor disabled — nothing to graph.
     _loadNextVaccineSchedule();
 
@@ -1632,28 +1632,16 @@ class _DashboardScreenState extends State<DashboardScreen>
   };
 
   Future<void> _fetchMLInsights() async {
-    if (!MlService.hasAccess) {
-      if (!mounted) return;
-      setState(() {
-        _mlCondition = 'Restricted';
-        _mlRecommendations = ['ML access is restricted for this account.'];
-        _mlForecast15 = null;
-        _mlForecast30 = null;
-        _mlSyntheticOnly = false;
-        _mlDisclaimer = '';
-        _mlLoading = false;
-      });
-      return;
-    }
+    final user = FirebaseAuth.instance.currentUser;
     setState(() => _mlLoading = true);
 
     try {
       // The server reads Firestore itself and caches its answer for ~45 s,
       // so calling this every minute does not multiply Firestore reads.
-      final result = await MlService.fetchForecast();
+      final result = await MlService.fetchForecast(user: user);
 
       if (!mounted) return;
-      if (!MlService.hasAccess) {
+      if (FirebaseAuth.instance.currentUser?.uid != user?.uid) {
         await _fetchMLInsights();
         return;
       }
@@ -1674,7 +1662,9 @@ class _DashboardScreenState extends State<DashboardScreen>
               _ => 'Use current readings to guide monitoring.',
             }
           else
-            result['message'] as String? ?? 'No forecast available.',
+            result['message'] as String? ??
+                result['detail'] as String? ??
+                'No forecast available.',
         ];
         _mlForecast15 = isOk
             ? (result['predicted_pig_temp_15min_c'] as num?)?.toDouble()
@@ -1686,18 +1676,35 @@ class _DashboardScreenState extends State<DashboardScreen>
         _mlDisclaimer = result['disclaimer'] as String? ?? '';
         _mlLoading = false;
       });
-    } catch (e) {
+    } catch (error) {
       if (!mounted) return;
+      if (FirebaseAuth.instance.currentUser?.uid != user?.uid) {
+        await _fetchMLInsights();
+        return;
+      }
+      final (condition, message) = switch (error) {
+        MlAuthFailure.signInRequired => (
+          'Sign in required',
+          'Please sign in again to access ML forecasts.',
+        ),
+        MlAuthFailure.accountForbidden => (
+          'Restricted',
+          'This account isn’t authorized for ML forecasts.',
+        ),
+        _ => (
+          'Unavailable',
+          'Forecast service unreachable. Check your internet connection.',
+        ),
+      };
       setState(() {
-        _mlCondition = "Unavailable";
-        _mlRecommendations = [
-          "Forecast service unreachable. Check your internet connection.",
-        ];
+        _mlCondition = condition;
+        _mlRecommendations = [message];
         _mlForecast15 = null;
         _mlForecast30 = null;
+        _mlSyntheticOnly = false;
+        _mlDisclaimer = '';
         _mlLoading = false;
       });
-      debugPrint('ML forecast error: $e');
     }
   }
 
@@ -1930,6 +1937,8 @@ class _DashboardScreenState extends State<DashboardScreen>
             const SizedBox(height: 16),
             _buildWeatherCard(isDarkMode),
             const SizedBox(height: 16),
+            _buildThermalHeatmap(isDarkMode),
+            const SizedBox(height: 16),
             if (widget.sprinklerController case final controller?) ...[
               SprinklerRecommendationCard(
                 controller: controller,
@@ -1937,8 +1946,6 @@ class _DashboardScreenState extends State<DashboardScreen>
               ),
               const SizedBox(height: 16),
             ],
-            _buildThermalHeatmap(isDarkMode),
-            const SizedBox(height: 16),
             _buildQuickStatsRow(isDarkMode),
             const SizedBox(height: 16),
             _buildBottomStatsRow(isDarkMode),

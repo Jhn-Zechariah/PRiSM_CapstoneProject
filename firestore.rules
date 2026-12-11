@@ -102,47 +102,78 @@ service cloud.firestore {
       allow read: if isFarmUser();
       allow write: if isDevice();
     }
-    // v2 uses an immutable device-generated run ID. The Admin SDK adds
-    // intervalMinutes (int) and reassessAt (timestamp) for confirmed runs.
-    function optionalNumber(data, key, low, high) {
-      return !(key in data) || (data[key] is number && data[key] >= low && data[key] <= high);
+    // Device runs are append-only. Sensor readings can be null if unavailable.
+    function optionalReading(data, key, low, high) {
+      let value = data.get(key, null);
+      return value == null || (value is number && value >= low && value <= high);
+    }
+    function validRunId(id) {
+      return id.matches('^run_[0-9a-f]{16}_[0-9]{1,10}$');
+    }
+    function validRunTimestamp(value) {
+      return value is timestamp && value >= timestamp.date(2020, 1, 1)
+        && value <= request.time + duration.value(5, 's');
+    }
+    function validRunDuration(value) {
+      return value is int && value >= 0 && value <= 86400;
     }
     function validDeviceRun(id, data) {
-      return id.matches('^run_[0-9a-f]{16}_[0-9]{1,10}$')
+      return validRunId(id)
         && data.keys().hasAll(['schemaVersion', 'type', 'timestamp', 'status', 'startConfirmed'])
         && data.keys().hasOnly([
           'schemaVersion', 'type', 'timestamp', 'status', 'startConfirmed', 'endedAt',
           'durationSec', 'reason', 'stopReason', 'ambientTemp', 'ambientHumidity',
-          'pigBodyTemp', 'completionHumidity'
+          'pigBodyTemp', 'completionAmbientTemp', 'completionHumidity', 'completionPigBodyTemp'
         ])
         && data.schemaVersion == 2
         && data.type in ['manual', 'automatic']
         && data.status in ['completed', 'interrupted', 'failed']
-        && data.timestamp is timestamp && data.timestamp <= request.time + duration.value(5, 's')
+        && validRunTimestamp(data.timestamp)
         && data.startConfirmed is bool
         && (data.status == 'completed'
           ? data.startConfirmed && 'endedAt' in data && 'durationSec' in data
           : data.status == 'interrupted' ||
             (!data.startConfirmed && !('endedAt' in data) && !('durationSec' in data)))
-        && (!('endedAt' in data) || (data.endedAt is timestamp
-          && data.endedAt <= request.time + duration.value(5, 's')
+        && (!('endedAt' in data) || (validRunTimestamp(data.endedAt)
           && (!data.startConfirmed || data.endedAt >= data.timestamp)))
-        && (!('durationSec' in data) || (data.durationSec is int
-          && data.durationSec >= 0 && data.durationSec <= 86400))
+        && (!('durationSec' in data) || validRunDuration(data.durationSec))
         && (!('reason' in data) || (data.reason is string && data.reason.size() > 0 && data.reason.size() <= 64))
         && (!('stopReason' in data) || (data.stopReason is string
           && data.stopReason.size() > 0 && data.stopReason.size() <= 64))
-        && optionalNumber(data, 'ambientTemp', -40, 80)
-        && optionalNumber(data, 'ambientHumidity', 0, 100)
-        && optionalNumber(data, 'pigBodyTemp', 0, 80)
-        && optionalNumber(data, 'completionHumidity', 0, 100);
+        && optionalReading(data, 'ambientTemp', -40, 80)
+        && optionalReading(data, 'ambientHumidity', 0, 100)
+        && optionalReading(data, 'pigBodyTemp', 0, 80)
+        && optionalReading(data, 'completionAmbientTemp', -40, 80)
+        && optionalReading(data, 'completionHumidity', 0, 100)
+        && optionalReading(data, 'completionPigBodyTemp', 0, 80);
+    }
+    function validLegacyRun(id, data) {
+      return validRunId(id)
+        && data.keys().hasAll(['timestamp', 'endedAt', 'durationSec'])
+        && data.keys().hasOnly(['timestamp', 'endedAt', 'durationSec'])
+        && validRunTimestamp(data.timestamp) && validRunTimestamp(data.endedAt)
+        && data.endedAt >= data.timestamp && validRunDuration(data.durationSec);
     }
     match /sprinkler_logs/{id} {
       allow read: if isFarmUser();
       allow create: if isDevice()
-        && (request.resource.data.keys().hasOnly(['type', 'durationSec', 'timestamp'])
-          || validDeviceRun(id, request.resource.data));
+        && (validDeviceRun(id, request.resource.data) || validLegacyRun(id, request.resource.data));
       allow update, delete: if false;
+    }
+
+    // A skip has no run ID and never contributes to run history or forecasting.
+    function validScheduleSkip(id, data) {
+      return id.matches('^[0-9]{10}$')
+        && data.keys().hasAll(['scheduledAt', 'skippedAt', 'reason'])
+        && data.keys().hasOnly(['scheduledAt', 'skippedAt', 'reason'])
+        && validRunTimestamp(data.scheduledAt) && validRunTimestamp(data.skippedAt)
+        && int(id) % 60 == 0 && data.scheduledAt == timestamp.value(int(id) * 1000)
+        && data.skippedAt >= data.scheduledAt
+        && data.skippedAt <= data.scheduledAt + duration.value(305, 's')
+        && data.reason is string && data.reason.size() > 0 && data.reason.size() <= 64;
+    }
+    match /sprinkler_schedule_skips/{id} {
+      allow create: if isDevice() && validScheduleSkip(id, request.resource.data);
     }
     // legacy hourly collections still read by lib/features/dashboard/presentation/pages/Dashboard_Screen.dart
     match /temperature_hourly/{id} { allow read: if isFarmUser(); allow write: if isDevice(); }

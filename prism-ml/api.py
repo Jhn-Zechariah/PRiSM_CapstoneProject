@@ -1,11 +1,12 @@
 """PRISM forecasting API (FastAPI). Predictions are computed on request and never stored.
 
-    uvicorn api:app --reload                      # local (needs credentials + PRISM_API_KEY)
+    uvicorn api:app --reload                      # local (needs credentials + ALLOWED_UIDS)
 
 Environment variables:
-  PRISM_API_KEY              required; clients send it in the X-API-Key header
-  FIREBASE_CREDENTIALS_JSON  service-account JSON text (Railway)   } one of
-  GOOGLE_APPLICATION_CREDENTIALS  path to a key file (local)      } these
+  ALLOWED_UIDS               comma-separated Firebase UIDs allowed to request forecasts
+  PRISM_API_KEY              optional legacy key for requests without a bearer token
+  FIREBASE_CREDENTIALS_JSON  service-account JSON text (Render)
+  GOOGLE_APPLICATION_CREDENTIALS  path to a key file (local alternative)
   PRISM_MODEL_PATH           optional, default models/current_model.joblib
 
 Firestore reads are kept low: an in-memory 60-minute window is filled once, then
@@ -24,9 +25,10 @@ from typing import Callable, Literal
 import pandas as pd
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
+from firebase_admin import auth, exceptions
 from pydantic import BaseModel
 
-from common import AMB, CURRENT_MODEL_PATH, HUM, PIG, SPR, get_firestore_client, load_config
+from common import AMB, CURRENT_MODEL_PATH, HUM, PIG, SPR, get_firebase_app, get_firestore_client, load_config
 from features import build_features, compute_thi, max_lookback
 import model_io
 from preprocess import to_minute_frame
@@ -34,26 +36,40 @@ from risk import recommendation, risk_level
 from sanity import check_live_window
 
 SERVICE_VERSION = "2.0.0"
-ALLOWED_ML_UID = "QaXqv3SX9YfdzRpyMbJXGYjxMnw1"
 
 
-def verify_ml_token(token: str) -> dict:
-    from firebase_admin import auth
+def require_ml_account(
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> None:
+    # TODO: remove after all clients are on +3
+    if authorization is None:
+        legacy_key = os.environ.get("PRISM_API_KEY")
+        if legacy_key and x_api_key and secrets.compare_digest(
+            x_api_key.encode("utf-8"), legacy_key.encode("utf-8")
+        ):
+            return
 
-    # Reuse the existing credential initialization; no sensor query is performed.
-    get_firestore_client()
-    return auth.verify_id_token(token, check_revoked=True)
-
-
-def require_ml_account(authorization: str | None = Header(default=None)):
     scheme, _, token = (authorization or "").partition(" ")
-    if scheme.lower() != "bearer" or not token.strip():
-        raise HTTPException(401, "Missing Firebase ID token")
+    token = token.strip()
+    challenge = {"WWW-Authenticate": "Bearer"}
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(401, "Missing Firebase ID token", headers=challenge)
+
     try:
-        claims = verify_ml_token(token.strip())
-    except Exception:
-        raise HTTPException(401, "Invalid or expired Firebase ID token") from None
-    if claims.get("uid") != ALLOWED_ML_UID:
+        firebase_app = get_firebase_app()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        raise HTTPException(503, "Firebase authentication is unavailable") from None
+
+    try:
+        claims = auth.verify_id_token(token, app=firebase_app, check_revoked=True)
+    except (ValueError, auth.InvalidIdTokenError, auth.UserDisabledError, auth.UserNotFoundError):
+        raise HTTPException(401, "Invalid or expired Firebase ID token", headers=challenge) from None
+    except exceptions.FirebaseError:
+        raise HTTPException(503, "Firebase authentication is unavailable") from None
+
+    allowed_uids = {uid.strip() for uid in os.environ.get("ALLOWED_UIDS", "").split(",")} - {""}
+    if claims.get("uid") not in allowed_uids:
         raise HTTPException(403, "ML access is restricted for this account")
 
 
@@ -265,20 +281,13 @@ def create_app(source: FirestoreSource | None = None, bundle: dict | None = None
         except Exception as e:   # the service still answers /health
             print(f"[api] model not loaded: {type(e).__name__}")
 
-    def require_key(x_api_key: str | None = Header(default=None)):
-        expected = os.environ.get("PRISM_API_KEY")
-        if not expected:
-            raise HTTPException(503, "Server API key is not configured")
-        if not x_api_key or not secrets.compare_digest(x_api_key, expected):
-            raise HTTPException(401, "Invalid or missing X-API-Key")
-
     @app.get("/", include_in_schema=False)
     def root():
         b = state["bundle"]
         return {"service": "PRISM forecast API", "api_version": SERVICE_VERSION,
                 "model_version": b.get("version") if b else None,
                 "endpoints": {"/health": "service + model status",
-                              "/predict": "forecast (requires X-API-Key and authorized Firebase bearer token)",
+                              "/predict": "forecast (requires an authorized Firebase bearer token)",
                               "/docs": "interactive API docs"}}
 
     @app.get("/health", response_model=HealthResponse)
@@ -290,7 +299,7 @@ def create_app(source: FirestoreSource | None = None, bundle: dict | None = None
             model_data_source=b and b.get("data_source"), synthetic_only_model=b and b.get("synthetic_only"),
             trained_at=b and b.get("trained_at"), uptime_s=round(time.monotonic() - state["started"], 1))
 
-    @app.get("/predict", response_model=PredictResponse, dependencies=[Depends(require_key), Depends(require_ml_account)])
+    @app.get("/predict", response_model=PredictResponse, dependencies=[Depends(require_ml_account)])
     def predict():
         ttl = cfg["api"]["cache_ttl_s"]
         with lock:

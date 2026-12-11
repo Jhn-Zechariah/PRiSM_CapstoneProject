@@ -11,6 +11,17 @@
 #include <esp_system.h>
 #endif
 
+namespace prismSprinkler {
+inline String timestamp(long epoch) {
+  const time_t value = (time_t)epoch;
+  struct tm utc;
+  gmtime_r(&value, &utc);
+  char iso[25];
+  strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &utc);
+  return String(iso);
+}
+}  // namespace prismSprinkler
+
 // Passive reporting for one PRISM controller. The sketch owns the relays,
 // timers, scheduler and network policy. This class never drives a relay.
 class PrismSprinklerTelemetry {
@@ -36,6 +47,24 @@ class PrismSprinklerTelemetry {
     }
     // No end time or duration can be recovered from an unexpected reset.
     persistTerminal();
+  }
+
+  // Keep the previous sample too: the safety task can stop the pump while
+  // the main loop is taking the next reading.
+  void sampled(float air, float humidity, float surface, unsigned long sampledAt) {
+    samples_[1] = samples_[0];
+    samples_[0] = {air, humidity, surface, sampledAt, true};
+  }
+
+  void started(bool automatic, unsigned long startMs) {
+    const Sample reading = sampleAt(startMs);
+    started(automatic, startMs, reading.air, reading.humidity, reading.surface);
+  }
+
+  void stopped(const char* source, unsigned long stoppedAt, unsigned long plannedMs) {
+    const Sample reading = sampleAt(stoppedAt);
+    ended(source, stoppedAt - startMs_, plannedMs, reading.humidity,
+          millis() - stoppedAt, reading.air, reading.surface);
   }
 
   void started(bool automatic, unsigned long startMs,
@@ -65,15 +94,21 @@ class PrismSprinklerTelemetry {
   }
 
   void ended(const char* source, unsigned long elapsedMs,
-             unsigned long plannedMs, float humidity) {
+             unsigned long plannedMs, float humidity,
+             unsigned long stopAgeMs = 0, float air = NAN, float surface = NAN) {
     if (!active_["id"].is<const char*>()) return;
     const bool automatic = active_["type"] == "automatic";
     const bool timedOut = strcmp(source, "max run time") == 0;
     const bool connectivityLost = strcmp(source, "wifi lost") == 0;
+    const bool lowWater = strcmp(source, "low water") == 0;
+    const bool invalidWater = strcmp(source, "water sensor invalid") == 0;
+    const bool staleWater = strcmp(source, "water reading stale") == 0;
     const bool stoppedEarly = automatic && !timedOut && elapsedMs < plannedMs;
     const unsigned long seconds = elapsedMs / 1000UL;
     long start = active_["started"] | 0L;
     long end = clockEpoch();
+    const long stopAgeSec = static_cast<long>(stopAgeMs / 1000UL);
+    if (end > 0) end = end - stopAgeSec >= 1577836800L ? end - stopAgeSec : 0;
 
     // Only reconstruct a missing wall-clock endpoint using the measured
     // elapsed time of the same boot. During a restart both stay unknown.
@@ -83,10 +118,16 @@ class PrismSprinklerTelemetry {
     active_["started"] = start;
     active_["ended"] = end;
     active_["durationSec"] = seconds;
-    active_["status"] = connectivityLost || stoppedEarly || !end ? "interrupted" : "completed";
+    active_["status"] = connectivityLost || lowWater || invalidWater || staleWater ||
+        stoppedEarly || !end ? "interrupted" : "completed";
     active_["stopReason"] = connectivityLost ? "Wi-Fi connection lost"
+        : lowWater ? "Low water level"
+        : invalidWater ? "Water sensor invalid"
+        : staleWater ? "Water reading stale"
         : timedOut ? "Run time limit reached" : "Stop command received";
+    setReading("completionAmbientTemp", air, -40, 80);
     setReading("completionHumidity", humidity, 0, 100);
+    setReading("completionPigBodyTemp", surface, 0, 80);
     completionObserved_ = end > 0;
     humidityPeakEpoch_ = end;
     if (completionObserved_) saveHumidityPeak();
@@ -153,7 +194,7 @@ class PrismSprinklerTelemetry {
       const String id = row["id"].as<String>();
       const String body = firestoreFields(row);
       if (body.isEmpty()) {
-        // Both timestamps are required to publish a completed run.
+        // The outbox cannot assign a wall-clock start after a clockless reboot.
         store_.remove(key);
         continue;
       }
@@ -183,6 +224,22 @@ class PrismSprinklerTelemetry {
   bool completionObserved_ = false;
   int humidityPeak_ = -1;
   long humidityPeakEpoch_ = 0;
+
+  struct Sample {
+    float air;
+    float humidity;
+    float surface;
+    unsigned long at;
+    bool captured;
+  };
+  Sample samples_[2]{};
+
+  Sample sampleAt(unsigned long edge) const {
+    for (const auto& sample : samples_) {
+      if (sample.captured && edge - sample.at <= 30000UL) return sample;
+    }
+    return {NAN, NAN, NAN, 0, false};
+  }
 
   void saveHumidityPeak() {
     if (!ready_) return;
@@ -255,27 +312,44 @@ class PrismSprinklerTelemetry {
     if (isfinite(value) && value >= low && value <= high) active_[name] = value;
   }
 
-  static String timestamp(long epoch) {
-    const time_t value = (time_t)epoch;
-    struct tm utc;
-    gmtime_r(&value, &utc);
-    char iso[25];
-    strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &utc);
-    return String(iso);
-  }
-
   static String firestoreFields(const StaticJsonDocument<640>& row) {
     const long start = row["started"] | 0L;
     const long end = row["ended"] | 0L;
-    if (start <= 0 || end < start || !row.containsKey("durationSec")) return String();
-    const unsigned long seconds = row["durationSec"].as<unsigned long>();
-    if (seconds > 86400UL) return String();
+    const char* status = row["status"] | "";
+    if (start < 1577836800L ||
+        (strcmp(status, "completed") != 0 && strcmp(status, "interrupted") != 0)) return String();
 
-    StaticJsonDocument<384> wrapped;
+    const bool confirmedEnd = end >= start && row.containsKey("durationSec");
+    const unsigned long seconds = row["durationSec"] | 0UL;
+    if ((strcmp(status, "completed") == 0 && !confirmedEnd) || seconds > 86400UL) {
+      return String();
+    }
+
+    StaticJsonDocument<1024> wrapped;
     JsonObject fields = wrapped.createNestedObject("fields");
-    fields["timestamp"]["timestampValue"] = timestamp(start);
-    fields["endedAt"]["timestampValue"] = timestamp(end);
-    fields["durationSec"]["integerValue"] = String(seconds);
+    fields["schemaVersion"]["integerValue"] = "2";
+    fields["type"]["stringValue"] = row["type"] == "automatic" ? "automatic" : "manual";
+    fields["timestamp"]["timestampValue"] = prismSprinkler::timestamp(start);
+    fields["status"]["stringValue"] = status;
+    fields["startConfirmed"]["booleanValue"] = true;
+    if (confirmedEnd) {
+      fields["endedAt"]["timestampValue"] = prismSprinkler::timestamp(end);
+      fields["durationSec"]["integerValue"] = String(seconds);
+    }
+    const char* const textFields[] = {"reason", "stopReason"};
+    for (const char* key : textFields) {
+      if (const char* value = row[key]) fields[key]["stringValue"] = value;
+    }
+    const char* const readings[] = {
+        "ambientTemp", "ambientHumidity", "pigBodyTemp",
+        "completionAmbientTemp", "completionHumidity", "completionPigBodyTemp",
+    };
+    for (const char* key : readings) {
+      if (row[key].isNull()) fields[key]["nullValue"] = nullptr;
+      else fields[key]["doubleValue"] = row[key].as<float>();
+    }
+
+    if (wrapped.overflowed()) return String();
     String body;
     serializeJson(wrapped, body);
     return body;
@@ -295,5 +369,112 @@ class PrismSprinklerTelemetry {
     target += firestore ? "\":{\"stringValue\":\"" : "\":\"";
     target += value;
     target += firestore ? "\"}," : "\",";
+  }
+};
+
+// One atomic NVS row consumes the local farm day and stores its skip reason.
+// Keep a two-week journal so a skip can survive both a reboot and an outage.
+class PrismSprinklerScheduleJournal {
+ public:
+  explicit PrismSprinklerScheduleJournal(Preferences& store) : store_(store) {}
+
+  void load(bool ready) {
+    ready_ = ready;
+    if (!ready_) return;
+    lastDay_ = store_.getInt("lastDay", -1);  // Existing firmware's daily cutoff.
+    for (unsigned int slot = 0; slot < days_; ++slot) {
+      char key[8];
+      slotKey(slot, key, sizeof(key));
+      if (!store_.isKey(key) || store_.getBytesLength(key) != sizeof(Decision)) continue;
+      auto& entry = entries_[slot];
+      if (store_.getBytes(key, &entry, sizeof(entry)) != sizeof(entry)) continue;
+      entry.reason[sizeof(entry.reason) - 1] = '\0';
+      if (entry.day > lastDay_) lastDay_ = entry.day;
+    }
+  }
+
+  bool consumed(int day) const { return day <= lastDay_; }
+
+  bool record(int day, unsigned long occurrence, const char* reason) {
+    lastDay_ = day;
+    if (!ready_) return false;
+
+    Decision entry{};
+    entry.day = day;
+    entry.occurrence = occurrence;
+    if (reason) {
+      const time_t now = time(nullptr);
+      entry.skippedAt = now >= (time_t)occurrence ? (unsigned long)now : occurrence;
+      snprintf(entry.reason, sizeof(entry.reason), "%s", reason);
+    }
+
+    const unsigned int slot = ((occurrence + 8UL * 3600UL) / 86400UL) % days_;
+    char key[8];
+    slotKey(slot, key, sizeof(key));
+    if (store_.putBytes(key, &entry, sizeof(entry)) != sizeof(entry)) return false;
+    entries_[slot] = entry;
+    return true;
+  }
+
+  template <typename Transport>
+  void flush(Transport upload) {
+    if (!ready_ || time(nullptr) < 1577836800L) return;
+    const unsigned long now = millis();
+    if (attempted_ && now - lastAttemptMs_ < 15000UL) return;
+
+    unsigned int selected = days_;
+    for (unsigned int slot = 0; slot < days_; ++slot) {
+      const auto& entry = entries_[slot];
+      if (entry.skippedAt > 0 && !entry.uploaded &&
+          (selected == days_ || entry.occurrence > entries_[selected].occurrence)) selected = slot;
+    }
+    if (selected == days_) return;
+    attempted_ = true;
+    lastAttemptMs_ = now;
+
+    auto& entry = entries_[selected];
+    StaticJsonDocument<320> wrapped;
+    JsonObject fields = wrapped.createNestedObject("fields");
+    fields["scheduledAt"]["timestampValue"] = prismSprinkler::timestamp(entry.occurrence);
+    fields["skippedAt"]["timestampValue"] = prismSprinkler::timestamp(entry.skippedAt);
+    fields["reason"]["stringValue"] = entry.reason;
+    String body;
+    serializeJson(wrapped, body);
+
+    const int result = upload(String(entry.occurrence), body);
+    if (result != 200 && result != 201 && result != 409) {
+      Serial.printf("[SCHEDULE] Skip upload deferred (HTTP %d)\n", result);
+      return;
+    }
+
+    // Firestore create is idempotent. If saving the receipt fails, reboot
+    // can replay this same occurrence without creating a second event.
+    entry.uploaded = true;
+    char key[8];
+    slotKey(selected, key, sizeof(key));
+    if (store_.putBytes(key, &entry, sizeof(entry)) != sizeof(entry)) {
+      Serial.println("[SCHEDULE] Could not save the skip upload receipt");
+    }
+  }
+
+ private:
+  struct Decision {
+    int day = -1;
+    unsigned long occurrence = 0;
+    unsigned long skippedAt = 0;
+    bool uploaded = false;
+    char reason[65] = {};
+  };
+
+  static constexpr unsigned int days_ = 14;
+  Preferences& store_;
+  Decision entries_[days_];
+  int lastDay_ = -1;
+  bool ready_ = false;
+  bool attempted_ = false;
+  unsigned long lastAttemptMs_ = 0;
+
+  static void slotKey(unsigned int slot, char* key, size_t size) {
+    snprintf(key, size, "day%02u", slot);
   }
 };

@@ -38,24 +38,25 @@ cd prism-ml
 python -m venv venv
 venv\Scripts\activate
 pip install -r requirements-dev.txt
-pytest                       # 36 tests, no network needed
+pytest                       # no network needed
 ```
 
 ### Credentials
 
-Never put the service-account key in the repo, and never paste its contents anywhere.
-The code reads credentials from environment variables only:
+Keep the service-account key in Render's environment settings or in a local file outside the repo.
+The service reads its credential configuration from environment variables.
 
 | Variable | Used for |
 |---|---|
 | `GOOGLE_APPLICATION_CREDENTIALS` | **Local:** path to the key file, which lives outside the repo |
-| `FIREBASE_CREDENTIALS_JSON` | **Railway:** the key's JSON *text* (loaded in memory, never written to disk). Takes priority if both are set. |
-| `PRISM_API_KEY` | Shared secret clients send in the `X-API-Key` header. Required by `/predict`. |
+| `FIREBASE_CREDENTIALS_JSON` | **Render:** the service-account JSON from Firebase project `prism-3cd2c`, loaded in memory. Takes priority if both credential variables are set. |
+| `ALLOWED_UIDS` | Comma-separated Firebase Authentication UIDs allowed to request forecasts. |
+| `PRISM_API_KEY` | Optional shared key for older builds sending only `X-API-Key`. Keep the existing value during the transition. |
 | `PRISM_MODEL_PATH` | Optional. Defaults to `models/current_model.joblib`. |
 
 ```powershell
 $env:GOOGLE_APPLICATION_CREDENTIALS = "C:\keys\<your-key>.json"   # outside the repo
-$env:PRISM_API_KEY = "<a long random string>"
+$env:ALLOWED_UIDS = "<authorized Firebase UID>"
 ```
 
 ## Commands
@@ -180,12 +181,14 @@ Plots: `reports/synthetic_20261026_day.png` (forecast vs actual),
 
 ## API
 
-`GET /predict` requires both `X-API-Key: <PRISM_API_KEY>` and
-`Authorization: Bearer <Firebase ID token>`. Only Firebase UID
-`QaXqv3SX9YfdzRpyMbJXGYjxMnw1` (angelinacanete76@gmail.com) is authorized.
-The verified UID is authoritative; an email or UID supplied by the client is not trusted.
-Missing/invalid tokens return 401; other accounts return 403, including for cached forecasts.
-Restart/redeploy the ML server and rebuild the Flutter app for this restriction to take effect.
+`GET /predict` accepts `Authorization: Bearer <Firebase ID token>`. The Firebase Admin SDK
+verifies the token, including revocation, and checks its UID against `ALLOWED_UIDS`.
+Missing or invalid authentication returns 401. A verified UID outside the allowlist returns
+403. The same checks apply to cached forecasts.
+
+During the transition, requests without an `Authorization` header may use
+`X-API-Key` if `PRISM_API_KEY` is set on Render. Requests carrying an
+`Authorization` header always go through Firebase verification.
 
 ```json
 {
@@ -214,7 +217,9 @@ Restart/redeploy the ML server and rebuild the Flutter app for this restriction 
 | `out_of_training_range` | 200 | Live readings outside the training envelope | `null` |
 | `model_unavailable` | 503 | No model file loaded | `null` |
 | `firestore_error` | 503 | Firestore could not be read | `null` |
-| — | 401 | Missing or wrong `X-API-Key` | — |
+| — | 401 | Missing or invalid authentication | — |
+| — | 403 | Verified Firebase UID is outside the allowlist | — |
+| — | 503 | Firebase authentication is unavailable | — |
 
 `GET /health` (no key) returns service status, model name/version/data source and uptime.
 
@@ -225,39 +230,41 @@ refresh reads only the docs newer than the last one seen (~5 per 45 s), plus
 idle for longer than the window, it re-seeds the hour rather than reading the whole gap.
 Predictions are never written anywhere.
 
-## Deploying on Railway
+## Deploying on Render
 
-1. New service from this GitHub repo. Set **Root Directory** to `prism-ml`.
-2. Railway installs `requirements.txt` and uses `.python-version` (3.13). Start command
-   (also in `Procfile`): `uvicorn api:app --host 0.0.0.0 --port $PORT`
-3. Variables: `FIREBASE_CREDENTIALS_JSON` (paste the key's JSON text in Railway's variable
-   editor, not in the repo), `PRISM_API_KEY`, optionally `PRISM_MODEL_PATH`.
-4. Commit `models/current_model.joblib` (~6 MB) so the build contains it. Never commit
-   credentials or bake them into an image.
-5. Check `https://<service>.up.railway.app/health`.
+1. In the [Render Dashboard](https://dashboard.render.com/), open the service serving
+   `prism-ml-opge.onrender.com`. Under **Settings**, confirm its source repository and
+   branch. For a deployment from this repo, the root directory is `prism-ml`, the
+   build command is `pip install -r requirements.txt` using Python 3.13, and the start
+   command is `uvicorn api:app --host 0.0.0.0 --port $PORT`.
+2. In the Firebase Console for `prism-3cd2c`, open **Authentication → Users** and copy
+   the UIDs to authorize. Include the currently authorized user to preserve access.
+3. In Render's **Environment** tab, set `ALLOWED_UIDS` to those comma-separated UIDs.
+   Keep the existing `FIREBASE_CREDENTIALS_JSON` and `PRISM_API_KEY` values in place.
+   If the service needs a new credential, use **Project settings → Service accounts →
+   Generate new private key** in Firebase and place the JSON in
+   `FIREBASE_CREDENTIALS_JSON` in Render.
+4. Deploy the backend commit with the updated environment, then check
+   `https://prism-ml-opge.onrender.com/health`. Verify an installed build can still
+   request a forecast before distributing the bearer-only app.
+5. After testers have updated, remove the legacy path and delete `PRISM_API_KEY`
+   from Render.
 
 ## Flutter integration
 
-`lib/core/services/ml_service.dart` has `MlService.fetchForecast()`, which calls
-`GET /predict` with the `X-API-Key` header. There is no request body: the server reads
-Firestore itself. The Dashboard's "Smart Recommendation" card calls it about once a minute.
-It shows the risk badge, both forecasts and the recommendation when `status == "ok"`, and
-the server's `message` otherwise. It also shows the disclaimer, and a "prototype (trained on
-simulated data)" label while `synthetic_only_model` is true.
+`lib/core/services/ml_service.dart` calls `GET /predict` with the signed-in user's
+Firebase ID token as a bearer token. The dashboard refreshes the forecast about once a
+minute. It prompts the user to sign in again after a 401 persists through a token refresh
+and shows an account restriction on 403.
 
-The URL and key are passed at build/run time, not hard-coded:
+The bundled `PRISM_ML_BASE_URL` defaults to `https://prism-ml-opge.onrender.com`.
+Run with the same public config used for releases:
 
 ```powershell
-flutter run --dart-define=PRISM_ML_URL=http://<laptop-ip>:8000 --dart-define=PRISM_API_KEY=<same key as the server>
+flutter run --dart-define-from-file=config/prism_public.json
 ```
 
-`PRISM_ML_URL` defaults to `http://192.168.1.130:8000`. For Railway, use the
-`https://<service>.up.railway.app` URL. Add the same `--dart-define` flags to
-`flutter build apk`.
-
-**Caveat:** a key shipped inside a mobile app can be extracted. It deters casual abuse but
-isn't strong protection. Verifying Firebase ID tokens on the server is the stronger option
-if needed later.
+See the [Android build guide](../docs/android-build-variants.md) for release commands.
 
 ## Retraining workflow
 

@@ -169,59 +169,72 @@ SprinklerRun? decodeRun(String id, Map<String, dynamic> data) {
   if (timestamp == null) return null;
   final seconds = _nonnegativeInt(data['durationSec']);
   final endedAt = sprinklerTimestamp(data['endedAt']);
-  if (endedAt != null && seconds != null && data['status'] == null &&
-      data['schemaVersion'] == null && !endedAt.isBefore(timestamp)) {
-    final observed = id.startsWith('observed_');
-    return SprinklerRun(
-      id: id,
-      recordedAt: timestamp,
-      startedAt: timestamp,
-      completedAt: observed ? null : endedAt,
-      observedOffAt: observed ? endedAt : null,
-      duration: Duration(seconds: seconds),
-      mode: ActivationMode.unknown,
-      status: observed ? RunStatus.observed : RunStatus.completed,
-    );
-  }
   final enhanced = data['schemaVersion'] == 2;
+  final compact =
+      data['schemaVersion'] == null &&
+      data['status'] == null &&
+      endedAt != null &&
+      !endedAt.isBefore(timestamp) &&
+      seconds != null;
+  final compactObserved = compact && id.startsWith('observed_');
   final status = switch (data['status']) {
     'completed' => RunStatus.completed,
     'interrupted' => RunStatus.interrupted,
     'failed' => RunStatus.failed,
     'in_progress' => RunStatus.inProgress,
     'observed' => RunStatus.observed,
-    _ when !enhanced && seconds != null && seconds > 0 => RunStatus.completed,
+    _ when compactObserved => RunStatus.observed,
+    _ when compact || (!enhanced && seconds != null && seconds > 0) =>
+      RunStatus.completed,
     _ => RunStatus.unknown,
   };
   final start =
-      status == RunStatus.failed || status == RunStatus.observed ||
+      status == RunStatus.failed ||
+          (status == RunStatus.observed && !compactObserved) ||
           (enhanced && data['startConfirmed'] != true)
       ? null
       : timestamp;
   final duration =
-      seconds != null && seconds <= 86400 && status != RunStatus.failed &&
-          status != RunStatus.observed
+      seconds != null &&
+          seconds <= 86400 &&
+          status != RunStatus.failed &&
+          (status != RunStatus.observed || compactObserved)
       ? Duration(seconds: seconds)
       : null;
-  final end = enhanced
-      ? sprinklerTimestamp(data['endedAt'])
-      : start != null && duration != null && status == RunStatus.completed
-      ? start.add(duration)
-      : null;
+  final confirmedEnd =
+      status == RunStatus.observed || status == RunStatus.failed
+      ? null
+      : endedAt ??
+            (!enhanced &&
+                    status == RunStatus.completed &&
+                    start != null &&
+                    duration != null
+                ? start.add(duration)
+                : null);
   return SprinklerRun(
     id: id,
     recordedAt: timestamp,
     startedAt: start,
-    completedAt: end != null && (start == null || !end.isBefore(start))
-        ? end
+    completedAt:
+        confirmedEnd != null && (start == null || !confirmedEnd.isBefore(start))
+        ? confirmedEnd
         : null,
     duration: duration,
-    observedOffAt: status == RunStatus.observed ? sprinklerTimestamp(data['observedOffAt']) : null,
+    observedOffAt: status == RunStatus.observed
+        ? sprinklerTimestamp(data['observedOffAt']) ?? endedAt
+        : null,
     mode: _activationMode(data['type']),
     status: status,
     reason: _text(data['reason']),
     stopReason: _text(data['stopReason']),
     measurements: SprinklerMeasurements.fromFields(data),
+    completionMeasurements: SprinklerMeasurements.fromFields({
+      'ambientTemp': data['completionAmbientTemp'],
+      'ambientHumidity': data['completionHumidity'],
+      'pigBodyTemp': data['completionPigBodyTemp'],
+    }),
+    activationSampleAt: sprinklerTimestamp(data['activationSampleAt']),
+    completionSampleAt: sprinklerTimestamp(data['completionSampleAt']),
   );
 }
 

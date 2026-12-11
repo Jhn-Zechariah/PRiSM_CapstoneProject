@@ -186,6 +186,9 @@ class SprinklerRun {
     this.reason,
     this.stopReason,
     this.measurements = const SprinklerMeasurements(),
+    this.completionMeasurements = const SprinklerMeasurements(),
+    this.activationSampleAt,
+    this.completionSampleAt,
   });
 
   final String id;
@@ -199,6 +202,9 @@ class SprinklerRun {
   final String? reason;
   final String? stopReason;
   final SprinklerMeasurements measurements;
+  final SprinklerMeasurements completionMeasurements;
+  final DateTime? activationSampleAt;
+  final DateTime? completionSampleAt;
 
   bool get appliedWater =>
       status == RunStatus.completed ||

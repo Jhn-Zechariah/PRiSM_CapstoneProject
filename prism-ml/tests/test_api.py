@@ -10,6 +10,7 @@ from features import feature_columns
 
 NOW = datetime(2026, 10, 26, 6, 0, tzinfo=timezone.utc)
 KEY = "test-key"
+ALLOWED_UID = "allowed-account"
 
 
 # ----------------------------------------------------------------------------- fake Firestore
@@ -84,15 +85,20 @@ def persistence_bundle(cfg):
 @pytest.fixture
 def make_client(cfg, monkeypatch):
     monkeypatch.setenv("PRISM_API_KEY", KEY)
+    monkeypatch.setenv("ALLOWED_UIDS", f" first-account, {ALLOWED_UID} , ")
+    firebase_app = object()
+    monkeypatch.setattr(api, "get_firebase_app", lambda: firebase_app)
 
-    def verify(token):
+    def verify(token, *, app, check_revoked):
+        assert app is firebase_app
+        assert check_revoked
         if token == "allowed-token":
-            return {"uid": api.ALLOWED_ML_UID}
+            return {"uid": ALLOWED_UID}
         if token == "other-token":
             return {"uid": "another-account"}
-        raise ValueError("Invalid token")
+        raise api.auth.InvalidIdTokenError("Invalid token")
 
-    monkeypatch.setattr(api, "verify_ml_token", verify)
+    monkeypatch.setattr(api.auth, "verify_id_token", verify)
 
     def _make(docs, clock=lambda: NOW, live=None, logs=()):
         fake = FakeClient()
@@ -106,28 +112,50 @@ def make_client(cfg, monkeypatch):
 
 
 def get(client):
-    return client.get("/predict", headers={"X-API-Key": KEY, "Authorization": "Bearer allowed-token"})
+    return client.get("/predict", headers={"Authorization": "Bearer allowed-token"})
 
 
-def test_requires_api_key(make_client):
-    client, _ = make_client(readings(60))
+def test_missing_token_and_invalid_legacy_key(make_client):
+    client, fake = make_client(readings(60))
     assert client.get("/predict").status_code == 401
     assert client.get("/predict", headers={"X-API-Key": "wrong"}).status_code == 401
     assert client.get("/health").status_code == 200
+    assert fake.reads == 0
+
+
+def test_legacy_key_without_bearer(make_client, monkeypatch):
+    client, _ = make_client(readings(60))
+    headers = {"X-API-Key": KEY}
+    assert client.get("/predict", headers=headers).status_code == 200
+    assert client.get(
+        "/predict", headers={**headers, "Authorization": "Bearer allowed-token"}
+    ).status_code == 200
+
+    monkeypatch.delenv("PRISM_API_KEY")
+    assert client.get("/predict", headers=headers).status_code == 401
+    assert get(client).status_code == 200
 
 
 @pytest.mark.parametrize("authorization,expected", [
-    (None, 401),
+    ("", 401),
     ("Basic allowed-token", 401),
     ("Bearer invalid-token", 401),
     ("Bearer other-token", 403),
 ])
-def test_rejects_unauthorized_accounts(make_client, authorization, expected):
+@pytest.mark.parametrize("legacy_key", [None, KEY])
+def test_rejects_unauthorized_accounts(make_client, authorization, expected, legacy_key):
     client, fake = make_client(readings(60))
-    headers = {"X-API-Key": KEY}
-    if authorization is not None:
-        headers["Authorization"] = authorization
+    headers = {"Authorization": authorization}
+    if legacy_key is not None:
+        headers["X-API-Key"] = legacy_key
     assert client.get("/predict", headers=headers).status_code == expected
+    assert fake.reads == 0
+
+
+def test_unconfigured_allowlist_denies_valid_token(make_client, monkeypatch):
+    monkeypatch.delenv("ALLOWED_UIDS")
+    client, fake = make_client(readings(60))
+    assert get(client).status_code == 403
     assert fake.reads == 0
 
 
@@ -135,9 +163,7 @@ def test_cached_forecast_still_requires_allowed_account(make_client):
     client, fake = make_client(readings(60))
     assert get(client).status_code == 200
     reads = fake.reads
-    response = client.get("/predict", headers={
-        "X-API-Key": KEY, "Authorization": "Bearer other-token",
-    })
+    response = client.get("/predict", headers={"Authorization": "Bearer other-token"})
     assert response.status_code == 403
     assert fake.reads == reads
 

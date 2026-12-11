@@ -399,7 +399,7 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
     if (_currentTemp == null) return "";
     final t = (_currentTemp! * 10).round() / 10;
 
-    if (t < 34.0) return "LOW";
+    if (t < 32.0) return "LOW";
     if (t <= 37.0) return "NORMAL";
     return "HIGH";
   }

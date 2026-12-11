@@ -1,7 +1,7 @@
 """Shared helpers: config loading, paths, column names and the Firestore client.
 
 Credentials (never written to disk, logged or printed):
-  1. FIREBASE_CREDENTIALS_JSON  - service-account JSON *text* (Railway). Preferred.
+  1. FIREBASE_CREDENTIALS_JSON  - service-account JSON *text* (Render). Preferred.
   2. GOOGLE_APPLICATION_CREDENTIALS - path to a key file (local development, ADC).
 """
 from __future__ import annotations
@@ -10,6 +10,7 @@ import json
 import os
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 
 import yaml
 
@@ -63,14 +64,20 @@ def bands(cfg: dict) -> dict:
     }
 
 
-def get_firestore_client():
-    """Return a Cloud Firestore client, initialising firebase-admin once."""
-    import firebase_admin
-    from firebase_admin import credentials, firestore
+_firebase_app_lock = Lock()
 
-    try:
-        firebase_admin.get_app()
-    except ValueError:
+
+def get_firebase_app():
+    """Return the Firebase Admin app shared by token verification and Firestore."""
+    import firebase_admin
+    from firebase_admin import credentials
+
+    with _firebase_app_lock:
+        try:
+            return firebase_admin.get_app()
+        except ValueError:
+            pass
+
         raw = os.environ.get("FIREBASE_CREDENTIALS_JSON")
         if raw:
             try:
@@ -78,10 +85,14 @@ def get_firestore_client():
             except ValueError:
                 # Never echo the variable's content
                 raise RuntimeError("FIREBASE_CREDENTIALS_JSON is set but is not valid JSON") from None
-            firebase_admin.initialize_app(credentials.Certificate(info))
-        elif os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
-            firebase_admin.initialize_app()   # Application Default Credentials
-        else:
-            raise RuntimeError("No Firebase credentials: set FIREBASE_CREDENTIALS_JSON "
-                               "or GOOGLE_APPLICATION_CREDENTIALS")
-    return firestore.client()
+            return firebase_admin.initialize_app(credentials.Certificate(info))
+        if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
+            return firebase_admin.initialize_app()   # Application Default Credentials
+        raise RuntimeError("No Firebase credentials: set FIREBASE_CREDENTIALS_JSON "
+                           "or GOOGLE_APPLICATION_CREDENTIALS")
+
+
+def get_firestore_client():
+    from firebase_admin import firestore
+
+    return firestore.client(app=get_firebase_app())

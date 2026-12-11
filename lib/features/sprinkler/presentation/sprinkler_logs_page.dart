@@ -8,6 +8,7 @@ import 'package:prism_app/core/widgets/app_top_bar.dart';
 import '../data/sprinkler_repository.dart';
 import '../domain/sprinkler_recommendation.dart';
 import 'sprinkler_controller.dart';
+import 'sprinkler_formatting.dart';
 
 class SprinklerLogsPage extends StatefulWidget {
   const SprinklerLogsPage({super.key, required this.controller});
@@ -120,7 +121,6 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final runs = _history ?? const <SprinklerRun>[];
     final offline = _offline;
     final failed = _historyError;
@@ -157,11 +157,6 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                             child: const Text('Retry'),
                           ),
                         ),
-                      Text(
-                        'Sprinkler History',
-                        style: theme.textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 8),
                       Align(
                         alignment: AlignmentDirectional.centerStart,
                         child: InputChip(
@@ -194,7 +189,7 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                                   : 'No sprinkler records for this date.',
                             ),
                           ),
-                      ...runs.map((run) => _runTile(context, run)),
+                      ...runs.map(_runTile),
                       if (_moreAvailable)
                         Center(
                           child: TextButton(
@@ -220,58 +215,160 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
     );
   }
 
-  Widget _runTile(BuildContext context, SprinklerRun run) {
-    final startedAt = run.startedAt;
-    final date = sprinklerFarmTime(startedAt ?? run.recordedAt);
+  Widget _runTile(SprinklerRun run) {
+    final date = sprinklerFarmTime(run.startedAt ?? run.recordedAt);
     final duration = run.duration;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final textColor = isDark ? Colors.white : Colors.black87;
-    final labelColor = isDark ? Colors.white60 : Colors.black54;
-
-    Widget detail(String label, String value) => Text.rich(
-      TextSpan(
-        style: TextStyle(fontSize: 13, color: labelColor),
-        children: [
-          TextSpan(text: '$label: '),
-          TextSpan(
-            text: value,
-            style: TextStyle(color: textColor, fontWeight: FontWeight.w500),
-          ),
-        ],
-      ),
-    );
-
     return Card(
       child: ListTile(
         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         leading: const Icon(Symbols.water_drop),
-        title: Text(
-          DateFormat.yMMMMd().format(date),
-          style: TextStyle(
-            color: textColor,
-            fontSize: 16,
-            fontWeight: FontWeight.bold,
-          ),
+        title: Text(DateFormat.yMMMMd().format(date)),
+        subtitle: Text(
+          [
+            _activationLabel(run.mode),
+            formatSprinklerTime(run.startedAt),
+            if (duration != null) formatSprinklerDuration(duration),
+          ].join(' · '),
         ),
-        subtitle: Padding(
-          padding: const EdgeInsets.only(top: 4),
+        trailing: const Icon(Symbols.chevron_right),
+        onTap: () => _showRunDetails(run),
+      ),
+    );
+  }
+
+  Future<void> _showRunDetails(SprinklerRun run) => showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    builder: (context) {
+      final theme = Theme.of(context);
+      final date = sprinklerFarmTime(run.startedAt ?? run.recordedAt);
+      final end = run.completedAt ?? run.observedOffAt;
+      final duration = run.duration;
+      return SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
           child: Column(
-            mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              detail(
-                'Duration',
-                duration == null ? 'Unavailable' : '${duration.inSeconds} sec',
+              Row(
+                children: [
+                  Expanded(
+                    child: Semantics(
+                      header: true,
+                      child: Text(
+                        DateFormat.yMMMMd().format(date),
+                        style: theme.textTheme.headlineSmall,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Symbols.close),
+                    tooltip: 'Close',
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
               ),
-              const SizedBox(height: 2),
-              detail(
-                'Time activated',
-                startedAt == null ? 'Unavailable' : DateFormat.jm().format(date),
+              Text(
+                [
+                  _activationLabel(run.mode),
+                  if (duration != null) formatSprinklerDuration(duration),
+                ].join(' · '),
+                style: theme.textTheme.bodyMedium,
               ),
+              const SizedBox(height: 20),
+              _RunReadings(
+                label: 'Time activated (On)',
+                time: _detailTime(run.startedAt, date),
+                measurements: run.measurements,
+                sampledAt: run.activationSampleAt,
+              ),
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 12),
+                child: Divider(),
+              ),
+              _RunReadings(
+                label: 'Time stopped (Off)',
+                time: _detailTime(end, date),
+                measurements: run.completionMeasurements,
+                sampledAt: run.completionSampleAt,
+              ),
+              if (run.stopReason case final reason?) ...[
+                const SizedBox(height: 12),
+                Text(reason, style: theme.textTheme.bodyMedium),
+              ],
             ],
           ),
         ),
-      ),
+      );
+    },
+  );
+}
+
+String _activationLabel(ActivationMode mode) => switch (mode) {
+  ActivationMode.manual => 'Manual',
+  ActivationMode.automatic => 'Scheduled',
+  ActivationMode.unknown => 'Unknown activation',
+};
+
+String _detailTime(DateTime? time, DateTime headerDate) {
+  if (time == null) return 'Unavailable';
+  final farmTime = sprinklerFarmTime(time);
+  final formatter = DateUtils.isSameDay(farmTime, headerDate)
+      ? DateFormat('h:mm:ss a')
+      : DateFormat('MMM d, h:mm:ss a');
+  return formatter.format(farmTime);
+}
+
+class _RunReadings extends StatelessWidget {
+  const _RunReadings({
+    required this.label,
+    required this.time,
+    required this.measurements,
+    this.sampledAt,
+  });
+
+  final String label;
+  final String time;
+  final SprinklerMeasurements measurements;
+  final DateTime? sampledAt;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final readings = [
+      ('Pig surface temperature', measurements.surface, ' °C'),
+      ('Humidity', measurements.humidity, '%'),
+      ('Air temperature', measurements.air, ' °C'),
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Semantics(
+          header: true,
+          child: Text(label, style: theme.textTheme.titleMedium),
+        ),
+        Text(time, style: theme.textTheme.bodyLarge),
+        if (sampledAt case final sample?)
+          Text(
+            'Historical sample at ${DateFormat('h:mm:ss a').format(sprinklerFarmTime(sample))}',
+            style: theme.textTheme.bodySmall,
+          ),
+        const SizedBox(height: 8),
+        for (final (name, value, unit) in readings)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Row(
+              children: [
+                Expanded(child: Text(name)),
+                const SizedBox(width: 12),
+                Text(formatSprinklerReading(value, unit)),
+              ],
+            ),
+          ),
+      ],
     );
   }
 }

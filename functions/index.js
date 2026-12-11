@@ -1,4 +1,6 @@
+const { createHash } = require("node:crypto");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
+const { onTaskDispatched } = require("firebase-functions/v2/tasks");
 const { onDocumentWritten, onDocumentCreated } = require("firebase-functions/v2/firestore");
 const { logger } = require("firebase-functions");
 // Modular Admin SDK imports (the namespaced getAuth()/getFirestore()
@@ -7,33 +9,102 @@ const { initializeApp } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
 const { FieldValue, getFirestore, Timestamp } = require("firebase-admin/firestore");
 const { getMessaging } = require("firebase-admin/messaging");
+const { getFunctions } = require("firebase-admin/functions");
 const { recordCompletion, observeTelemetry } = require("./sprinkler_reassessment");
+const {
+    startedSprinklerAlert, endedSprinklerAlert, skippedSprinklerAlert,
+    legacySprinklerSkipAlert, queueSprinklerAlert, deliverSprinklerAlert,
+} = require("./sprinkler_notifications");
 initializeApp();
 
 exports.onSprinklerLogCreated = onDocumentCreated(
     { document: "sprinkler_logs/{runId}", retry: true },
-    (event) => recordCompletion(getFirestore(), event.data)
+    async (event) => {
+        const firestore = getFirestore();
+        const results = await Promise.allSettled([
+            recordCompletion(firestore, event.data),
+            queueSprinklerAlerts(firestore, [endedSprinklerAlert(event.data)].filter(Boolean)),
+        ]);
+        const errors = results.filter((result) => result.status === "rejected").map((result) => result.reason);
+        if (errors.length) throw new AggregateError(errors, "Could not process sprinkler completion");
+    }
 );
 
-async function safeSend(userId, payload) {
-    const account = getFirestore().collection("admins").doc(userId);
+exports.onSprinklerScheduleSkipCreated = onDocumentCreated(
+    { document: "sprinkler_schedule_skips/{occurrence}", retry: true },
+    async (event) => {
+        const alert = skippedSprinklerAlert(event.data);
+        if (alert) await queueSprinklerAlerts(getFirestore(), [alert]);
+    }
+);
+
+function permanentlyInvalidToken(code) {
+    return code === "messaging/invalid-registration-token" ||
+        code === "messaging/registration-token-not-registered";
+}
+
+async function removeInvalidRegistrations(firestore, account, registrations, legacyToken, invalidTokens) {
+    const cleanups = registrations
+        .map((device) => ({ ref: device.ref, field: "token", token: device.get("token") }))
+        .filter(({ token }) => invalidTokens.has(token));
+    if (invalidTokens.has(legacyToken)) {
+        cleanups.push({ ref: account, field: "fcmToken", token: legacyToken });
+    }
+
+    for (let offset = 0; offset < cleanups.length; offset += 100) {
+        const batch = cleanups.slice(offset, offset + 100);
+        await firestore.runTransaction(async (transaction) => {
+            const snapshots = await transaction.getAll(...batch.map(({ ref }) => ref));
+            for (const [index, { ref, field, token }] of batch.entries()) {
+                // A phone may have refreshed its token while FCM was responding.
+                if (snapshots[index].get(field) !== token) continue;
+                if (field === "fcmToken") transaction.update(ref, { fcmToken: FieldValue.delete() });
+                else transaction.delete(ref);
+            }
+        });
+    }
+}
+
+function canRetryPush(error) {
+    return ![
+        "messaging/invalid-argument",
+        "messaging/invalid-registration-token",
+        "messaging/registration-token-not-registered",
+        "messaging/mismatched-credential",
+        "messaging/authentication-error",
+    ].includes(error?.code);
+}
+
+async function safeSend(userId, payload, options = {}) {
+    const firestore = getFirestore();
+    const account = firestore.collection("admins").doc(userId);
+    let accepted = 0;
+    let retryableFailure = null;
+    let registrations = [];
+    let legacyToken;
+    const invalidTokens = new Set();
     try {
         const [profile, devices] = await Promise.all([
-            account.get(),
+            options.profileData !== undefined
+                ? options.profileData
+                : account.get().then((snapshot) => snapshot.data()),
             account.collection("notificationDevices").get(),
         ]);
-        const tokens = new Set(devices.docs.map((device) => device.get("token")));
+        registrations = devices.docs;
+        legacyToken = profile?.fcmToken;
+        const tokens = new Set(registrations.map((device) => device.get("token")));
         // Older app builds still register a single token on the account.
-        tokens.add(profile.get("fcmToken"));
+        tokens.add(legacyToken);
         const recipients = [...tokens].filter((token) => typeof token === "string" && token.length > 0);
 
-        let accepted = 0;
         for (let offset = 0; offset < recipients.length; offset += 500) {
             const batch = recipients.slice(offset, offset + 500);
             const result = await getMessaging().sendEachForMulticast({ ...payload, tokens: batch });
             accepted += result.successCount;
-            for (const response of result.responses) {
+            for (const [index, response] of result.responses.entries()) {
                 if (!response.success) {
+                    if (permanentlyInvalidToken(response.error?.code)) invalidTokens.add(batch[index]);
+                    if (canRetryPush(response.error)) retryableFailure = response.error ?? new Error("FCM failed");
                     logger.warn("Failed to send notification to a registered device", {
                         userId,
                         code: response.error?.code,
@@ -41,10 +112,20 @@ async function safeSend(userId, payload) {
                 }
             }
         }
+        if (options.retryTransient && accepted === 0 && retryableFailure) throw retryableFailure;
         return accepted;
     } catch (error) {
         logger.error(`Failed to send notification to user ${userId}:`, error);
-        return 0;
+        if (options.retryTransient && accepted === 0 && canRetryPush(error)) throw error;
+        return options.retryTransient ? accepted : 0;
+    } finally {
+        if (invalidTokens.size > 0) {
+            try {
+                await removeInvalidRegistrations(firestore, account, registrations, legacyToken, invalidTokens);
+            } catch (error) {
+                logger.error("Failed to remove invalid notification registrations", { userId, error });
+            }
+        }
     }
 }
 function channelFor(prefs, critical = false) {
@@ -63,10 +144,14 @@ async function getCachedAdmin(firestore, cache, userId) {
     if (!userId) return null;
     if (cache.has(userId)) return cache.get(userId);
 
-    const userDoc = await firestore.collection("admins").doc(userId).get();
-    const userData = userDoc.exists ? userDoc.data() : null;
-    cache.set(userId, userData);
-    return userData;
+    const pending = firestore.collection("admins").doc(userId).get()
+        .then((snapshot) => snapshot.data() ?? null)
+        .catch((error) => {
+            cache.delete(userId);
+            throw error;
+        });
+    cache.set(userId, pending);
+    return pending;
 }
 
 // The farm runs on Philippine time (UTC+8, no daylight saving). The app
@@ -117,15 +202,11 @@ function daysUntil(value) {
 /**
  * Scheduled function to check stock levels daily at 8:00 AM.
  */
-exports.dailyLowStockCheck = onSchedule({
-    schedule: "0 8 * * *",
-    timeZone: "Asia/Manila",
-}, async (event) => {
+async function checkDailyLowStock(firestore, medicines, adminCache) {
     logger.info("⏰ Commencing daily low stock cron check...");
-    const firestore = getFirestore();
 
     try {
-        const medicinesSnapshot = await firestore.collection("medicines").get();
+        const medicinesSnapshot = await medicines;
         const userMedicinesMap = {};
 
         medicinesSnapshot.forEach((doc) => {
@@ -138,8 +219,6 @@ exports.dailyLowStockCheck = onSchedule({
                 userMedicinesMap[data.userId].push({ name: data.name, totalStock, unit: data.measurementUnit || data.measurement_unit || "units" });
             }
         });
-
-        const adminCache = new Map();
 
         for (const userId in userMedicinesMap) {
             const userData = await getCachedAdmin(firestore, adminCache, userId);
@@ -155,7 +234,7 @@ exports.dailyLowStockCheck = onSchedule({
                     notification: { title: "⚠️ Daily Low Stock Summary", body: bodyText },
                     android: { notification: { channelId: channelFor(prefs) } },
                     data: { type: "stock_alert" }
-                });
+                }, { profileData: userData });
             }
         }
 
@@ -163,23 +242,18 @@ exports.dailyLowStockCheck = onSchedule({
     } catch (error) {
         logger.error("💥 Low stock check error:", error);
     }
-});
+}
 
 /**
  * Scheduled function to check expiration dates of stocks daily at 8:00 AM.
  * Notifies once per day for any stock that is expired or within 7 days of
  * expiring, batched into a single notification per user.
  */
-exports.dailyExpirationCheck = onSchedule({
-    schedule: "0 8 * * *",
-    timeZone: "Asia/Manila",
-}, async (event) => {
+async function checkDailyExpiration(firestore, medicines, adminCache) {
     logger.info("⏰ Commencing daily medicine expiration audit...");
-    const firestore = getFirestore();
 
     try {
-        const medicinesSnapshot = await firestore.collection("medicines").get();
-        const adminCache = new Map();
+        const medicinesSnapshot = await medicines;
 
         // Collect all expiration alerts per user first, then send one
         // batched notification per user instead of one per stock item.
@@ -240,14 +314,14 @@ exports.dailyExpirationCheck = onSchedule({
                         medId: alerts[0].medId,
                         stockId: alerts[0].stockId,
                     }
-                });
+                }, { profileData: userData });
                 logger.info(`📩 Sent expiration alert (${alerts.length} item(s)) to user ${userId}`);
             }
         }
     } catch (error) {
         logger.error("💥 Expiration check error:", error);
     }
-});
+}
 
 /**
  * Clears nextSchedule on intakes whose scheduled day has already passed.
@@ -277,12 +351,8 @@ async function clearPassedSchedules(firestore, todayStart, todayStr) {
  * Notifies 2 days before, tomorrow (1), and today (0), then clears
  * schedules whose day has already passed.
  */
-exports.dailyIntakeScheduleCheck = onSchedule({
-    schedule: "0 8 * * *",
-    timeZone: "Asia/Manila",
-}, async (event) => {
+async function checkDailyIntakeSchedule(firestore, adminCache) {
     logger.info("⏰ Commencing daily intake schedule check...");
-    const firestore = getFirestore();
 
     // Today .. today+2 in Philippine time, as both Timestamp bounds (current
     // records) and "YYYY-MM-DD" bounds (older records saved as strings).
@@ -305,7 +375,6 @@ exports.dailyIntakeScheduleCheck = onSchedule({
         ]);
 
         const pigCache = new Map();
-        const adminCache = new Map();
 
         for (const doc of [...timestampSnap.docs, ...legacySnap.docs]) {
             const data = doc.data();
@@ -355,7 +424,7 @@ exports.dailyIntakeScheduleCheck = onSchedule({
                 notification: { title, body },
                 android: { notification: { channelId: channelFor(prefs) } },
                 data: { type: "vax_alert", pigId: data.pigId }
-            });
+            }, { profileData: userData });
         }
     } catch (error) {
         logger.error("💥 Intake check error:", error);
@@ -366,6 +435,26 @@ exports.dailyIntakeScheduleCheck = onSchedule({
         await clearPassedSchedules(firestore, todayStart, todayStr);
     } catch (error) {
         logger.error("💥 Passed schedule cleanup error:", error);
+    }
+}
+
+exports.dailyFarmChecks = onSchedule({
+    schedule: "0 8 * * *",
+    timeZone: "Asia/Manila",
+}, async () => {
+    const firestore = getFirestore();
+    const adminCache = new Map();
+    const medicines = firestore.collection("medicines").get();
+    const checks = [
+        ["low stock", checkDailyLowStock(firestore, medicines, adminCache)],
+        ["expiration", checkDailyExpiration(firestore, medicines, adminCache)],
+        ["intake", checkDailyIntakeSchedule(firestore, adminCache)],
+    ];
+    const results = await Promise.allSettled(checks.map(([, result]) => result));
+    for (const [index, result] of results.entries()) {
+        if (result.status === "rejected") {
+            logger.error("Daily farm check failed", { check: checks[index][0], error: result.reason });
+        }
     }
 });
 
@@ -433,7 +522,7 @@ async function getIotAdmins(firestore) {
  */
 function checkIotThresholds(userData, tempAvg, humidity, hasTemp, hasHumidity, airTemp) {
     const thresholds = userData.iotThresholds;
-    if (!thresholds || thresholds.isIotEnabled === false) return null;
+    if (thresholds?.isIotEnabled !== true) return null;
 
     const prefs = userData.notificationPreferences || {};
     if (prefs.isNotifEnabled === false) return null;
@@ -452,9 +541,10 @@ function checkIotThresholds(userData, tempAvg, humidity, hasTemp, hasHumidity, a
         const wasOver = alertState.tempAvg === true;
 
         if (isOver && !wasOver) {
-            breaches.push(
-                `Body surface temperature is ${tempAvg.toFixed(1)}°C, at or above the ${thresholds.maxTemp}°C limit.`
-            );
+            breaches.push({
+                preference: "isHighTempAlert",
+                message: `Body surface temperature is ${tempAvg.toFixed(1)}°C, at or above the ${thresholds.maxTemp}°C limit.`,
+            });
         }
         if (isOver !== wasOver) {
             updates["iotAlertState.tempAvg"] = isOver;
@@ -477,9 +567,10 @@ function checkIotThresholds(userData, tempAvg, humidity, hasTemp, hasHumidity, a
         }
 
         if (isOver && !wasOver) {
-            breaches.push(
-                `Humidity is ${humidity.toFixed(1)}%, at or above the ${thresholds.maxHumidity}% limit.`
-            );
+            breaches.push({
+                preference: "isHighHumidityAlert",
+                message: `Humidity is ${humidity.toFixed(1)}%, at or above the ${thresholds.maxHumidity}% limit.`,
+            });
         }
         if (isOver !== wasOver) {
             updates["iotAlertState.humidity"] = isOver;
@@ -501,105 +592,71 @@ function checkIotThresholds(userData, tempAvg, humidity, hasTemp, hasHumidity, a
             updates["iotAlertState.airTemp"] = isOver;
         }
         if (isOver && !wasOver) {
-            breaches.push(
-                `Air temperature is ${airTemp.toFixed(1)}°C, at or above the ${thresholds.maxAirTemp}°C limit.`
-            );
+            breaches.push({
+                preference: "isHighAirTempAlert",
+                message: `Air temperature is ${airTemp.toFixed(1)}°C, at or above the ${thresholds.maxAirTemp}°C limit.`,
+            });
         }
     }
 
     return { userData, prefs, updates, breaches };
 }
 
-function scheduledSprinklerAlerts(before, after) {
-    const alerts = [];
-    const started = after.lastScheduledSprinklerStart;
-    const ended = after.lastScheduledSprinklerEnd;
-
-    if (Number.isSafeInteger(started) && started > 0 && started !== before.lastScheduledSprinklerStart) {
-        alerts.push({
-            run: started,
-            phase: "started",
-            title: "Scheduled Sprinkler Started",
-            body: "The sprinkler started its daily automatic run.",
-        });
-    }
-
-    if (Number.isSafeInteger(ended) && ended > 0 && ended !== before.lastScheduledSprinklerEnd) {
-        const seconds = after.lastScheduledSprinklerDurationSec;
-        const duration = Number.isSafeInteger(seconds) && seconds >= 0
-            ? ` It ran for ${Math.floor(seconds / 60)} min ${seconds % 60} sec.`
-            : "";
-        alerts.push({
-            run: ended,
-            phase: "ended",
-            title: "Scheduled Sprinkler Ended",
-            body: `The daily automatic sprinkler run ended.${duration}`,
-        });
-    }
-
-    return alerts;
+async function queueSprinklerAlerts(firestore, alerts, admins) {
+    if (alerts.length === 0) return;
+    const recipients = admins ?? await getIotAdmins(firestore);
+    await Promise.all(recipients.flatMap(({ ref }) => alerts.map((alert) => queueSprinklerAlert(ref, alert))));
 }
 
-async function sendScheduledSprinklerAlerts(firestore, admin, alerts) {
-    for (const alert of alerts) {
-        const deliveryField = `scheduledSprinklerAlertState.${alert.phase}`;
-        const attemptKey = `${alert.phase}Attempt`;
-        const attemptField = `scheduledSprinklerAlertState.${attemptKey}`;
-        const claim = await firestore.runTransaction(async (transaction) => {
-            const account = (await transaction.get(admin.ref)).data();
-            const preferences = account?.notificationPreferences || {};
-            if (account?.iotThresholds?.isIotEnabled !== true || preferences.isNotifEnabled === false) {
-                return null;
-            }
-            const state = account.scheduledSprinklerAlertState || {};
-            if (alert.run <= (state[alert.phase] || 0)) return null;
-            // Suppress a late start event if this run's end was already processed.
-            if (alert.phase === "started" && alert.run <= (state.ended || 0)) return null;
-            if (alert.expiresAt === undefined) {
-                transaction.update(admin.ref, { [deliveryField]: alert.run });
-                return { preferences };
-            }
-
-            const now = Date.now();
-            const pending = state[attemptKey];
-            if (now >= alert.expiresAt || (pending && pending.until > now)) return null;
-
-            // Claim an attempt so concurrent scheduler invocations cannot send the same alert.
-            // A later tick can retry if FCM fails or the invocation stops mid-send.
-            const attempt = { run: alert.run, until: now + 60_000 };
-            transaction.update(admin.ref, { [attemptField]: attempt });
-            return { preferences, attempt };
-        });
-        if (claim === null) continue;
-
-        const { preferences, attempt } = claim;
-        const android = { notification: { channelId: channelFor(preferences) } };
-        if (attempt) {
-            android.priority = "high";
-            android.ttl = Math.max(0, alert.expiresAt - Date.now());
-            android.notification.tag = `sprinkler-${alert.phase}-${alert.run}`;
+async function deliverScheduledSprinklerReminder(firestore, admin, alert) {
+    const deliveryField = `scheduledSprinklerAlertState.${alert.phase}`;
+    const attemptKey = `${alert.phase}Attempt`;
+    const attemptField = `scheduledSprinklerAlertState.${attemptKey}`;
+    const claim = await firestore.runTransaction(async (transaction) => {
+        const account = (await transaction.get(admin.ref)).data();
+        const preferences = account?.notificationPreferences || {};
+        if (account?.iotThresholds?.isIotEnabled !== true || preferences.isNotifEnabled === false) {
+            return null;
         }
-        const devices = android.ttl === 0 ? 0 : await safeSend(admin.id, {
-            notification: { title: alert.title, body: alert.body },
-            android,
-            data: { type: `scheduled_sprinkler_${alert.phase}` },
-        });
-        if (devices > 0) {
-            logger.info("FCM accepted scheduled sprinkler alert", { phase: alert.phase, devices });
-        }
-        if (attempt) {
-            await firestore.runTransaction(async (transaction) => {
-                const state = (await transaction.get(admin.ref)).data()?.scheduledSprinklerAlertState;
-                const pending = state?.[attemptKey];
-                if (pending?.run !== alert.run || pending.until !== attempt.until) return;
-                const updates = { [attemptField]: FieldValue.delete() };
-                if (devices > 0) updates[deliveryField] = alert.run;
-                transaction.update(admin.ref, updates);
-            });
-            if (devices === 0) {
-                logger.warn("FCM did not accept sprinkler pause notification", { phase: alert.phase, run: alert.run });
-            }
-        }
+        const state = account.scheduledSprinklerAlertState || {};
+        if (alert.run <= (state[alert.phase] || 0)) return null;
+
+        const now = Date.now();
+        const pending = state[attemptKey];
+        if (now >= alert.expiresAt || (pending && pending.until > now)) return null;
+        const attempt = { run: alert.run, until: now + 60_000 };
+        transaction.update(admin.ref, { [attemptField]: attempt });
+        return { preferences, attempt, account };
+    });
+    if (!claim) return;
+
+    const { preferences, attempt, account } = claim;
+    const ttl = alert.expiresAt - Date.now();
+    const devices = ttl <= 0 ? 0 : await safeSend(admin.id, {
+        notification: { title: alert.title, body: alert.body },
+        android: {
+            priority: "high",
+            ttl,
+            notification: {
+                channelId: channelFor(preferences),
+                tag: `sprinkler-${alert.phase}-${alert.run}`,
+            },
+        },
+        data: { type: `scheduled_sprinkler_${alert.phase}` },
+    }, { profileData: account });
+
+    await firestore.runTransaction(async (transaction) => {
+        const state = (await transaction.get(admin.ref)).data()?.scheduledSprinklerAlertState;
+        const pending = state?.[attemptKey];
+        if (pending?.run !== alert.run || pending.until !== attempt.until) return;
+        const updates = { [attemptField]: FieldValue.delete() };
+        if (devices > 0) updates[deliveryField] = alert.run;
+        transaction.update(admin.ref, updates);
+    });
+    if (devices > 0) {
+        logger.info("FCM accepted scheduled sprinkler alert", { phase: alert.phase, devices });
+    } else {
+        logger.warn("FCM did not accept sprinkler notification", { phase: alert.phase, run: alert.run });
     }
 }
 
@@ -639,152 +696,75 @@ function scheduledSprinklerReminder(run) {
 }
 
 const SPRINKLER_READING_MAX_AGE_MS = 60_000;
-const SPRINKLER_CATCHUP_MS = 5 * 60_000;
-const SPRINKLER_CLOCK_BUFFER_MS = 60_000;
-const SPRINKLER_RESTORED_ALERT_WINDOW_MS = 5 * 60_000;
+const REMINDER_LOOKAHEAD_MS = 15 * 60_000;
+const REMINDER_DELIVERY_WINDOW_MS = 5 * 60_000;
 
-function sprinklerResumeAt(startsAt) {
-    // The deployed ESP32 accepts starts in the scheduled minute and the four
-    // following minutes. Allow one more minute for clock differences.
-    return startsAt + SPRINKLER_CATCHUP_MS + SPRINKLER_CLOCK_BUFFER_MS;
+function scheduledReminderTasks(settings, now, horizon) {
+    const run = nextScheduledSprinklerRun(settings, now);
+    if (!run) return [];
+    return [60, 30].map((minutes) => ({
+        startsAt: run.startsAt,
+        minutes,
+        dueAt: run.startsAt - minutes * 60_000,
+    })).filter(({ dueAt }) => dueAt >= now && dueAt <= horizon);
 }
 
-async function requestScheduledSprinklerSkip(firestore, config, pauseRef, scheduledAt) {
-    const sensor = firestore.collection("live_sensor").doc("latest");
-    return firestore.runTransaction(async (transaction) => {
-        const [configSnapshot, pauseSnapshot] = await transaction.getAll(config, pauseRef);
-        const settings = configSnapshot.data();
-        const currentPause = pauseSnapshot.data();
-        const run = nextScheduledSprinklerRun(settings, scheduledAt);
-        if (settings?.scheduledSprinklerPause || run?.minutes !== 5 ||
-            !Number.isFinite(settings.maxTemp) || Date.now() >= run.startsAt ||
-            (currentPause && (!currentPause.restoredAt || currentPause.startsAt === run.startsAt))) {
-            return null;
+async function enqueueScheduledReminders(settings, now, horizon) {
+    const queue = getFunctions().taskQueue("sendScheduledSprinklerReminder");
+    await Promise.all(scheduledReminderTasks(settings, now, horizon).map(async (task) => {
+        const id = createHash("sha256").update(`${task.startsAt}:${task.minutes}`).digest("hex");
+        try {
+            await queue.enqueue(task, { id, scheduleTime: new Date(task.dueAt) });
+        } catch (error) {
+            if (error.code !== "functions/task-already-exists") throw error;
         }
-
-        const reading = (await transaction.get(sensor)).data();
-        const age = Date.now() - reading?.timestamp?.toMillis?.();
-        if (reading?.pigBodyTempValid === false || !Number.isFinite(reading?.pigBodyTemp) ||
-            !Number.isFinite(age) || age < 0 || age > SPRINKLER_READING_MAX_AGE_MS ||
-            reading.pigBodyTemp >= settings.maxTemp || Date.now() >= run.startsAt) {
-            return null;
-        }
-
-        const pause = {
-            schedule: run.schedule,
-            startsAt: run.startsAt,
-            durationMins: settings.durationMins ?? null,
-            maxTemp: settings.maxTemp,
-            resumeAt: sprinklerResumeAt(run.startsAt),
-        };
-        // Keep server-only metadata out of the ESP32's fixed-size JSON config.
-        transaction.update(config, { isSprinklerAuto: false });
-        transaction.set(pauseRef, pause);
-        return pause;
-    });
-}
-
-function sprinklerPauseMatches(settings, pause) {
-    return settings?.isIotEnabled === true && settings.isSprinklerAuto === false &&
-        settings.schedule === pause.schedule && (settings.durationMins ?? null) === pause.durationMins &&
-        settings.maxTemp === pause.maxTemp;
-}
-
-async function advanceScheduledSprinklerPause(firestore, config, pauseRef) {
-    return firestore.runTransaction(async (transaction) => {
-        const [configSnapshot, pauseSnapshot] = await transaction.getAll(config, pauseRef);
-        const settings = configSnapshot.data();
-        const legacy = settings?.scheduledSprinklerPause;
-        let pause = pauseSnapshot.data();
-        const configUpdates = {};
-
-        if (legacy) {
-            // Recover a pause created by the previous function before deployment.
-            const duration = Number.isInteger(legacy.durationMins) && legacy.durationMins > 0
-                ? legacy.durationMins
-                : 5;
-            const startsAt = legacy.resumeAt - (duration + 1) * 60_000;
-            pause = { ...legacy, startsAt, resumeAt: Math.max(legacy.resumeAt, sprinklerResumeAt(startsAt)) };
-            configUpdates.scheduledSprinklerPause = FieldValue.delete();
-        }
-        if (!pause || pause.restoredAt) return pause;
-
-        if (!sprinklerPauseMatches(settings, pause)) {
-            transaction.delete(pauseRef);
-            if (legacy) transaction.update(config, configUpdates);
-            return null;
-        }
-
-        const now = Date.now();
-        if (now >= pause.resumeAt) {
-            transaction.update(config, { ...configUpdates, isSprinklerAuto: true });
-            const restored = { ...pause, restoredAt: now };
-            transaction.set(pauseRef, restored);
-            return restored;
-        }
-        if (legacy) {
-            transaction.update(config, configUpdates);
-            transaction.set(pauseRef, pause);
-        }
-        return pause;
-    });
-}
-
-function sprinklerPauseAlert(pause) {
-    const restored = pause.restoredAt !== undefined;
-    const expiresAt = restored ? pause.restoredAt + SPRINKLER_RESTORED_ALERT_WINDOW_MS : pause.startsAt;
-    if (Date.now() >= expiresAt) return null;
-
-    return {
-        run: pause.startsAt / 1000,
-        expiresAt,
-        phase: restored ? "auto_resumed" : "skip_requested",
-        title: restored ? "Automatic Sprinkler Back On" : "Sprinkler Skip Requested",
-        body: restored
-            ? "Automatic mode is on for the next scheduled run."
-            : `${pause.schedule} run paused. Pig temperature is below the limit.`,
-    };
+    }));
 }
 
 exports.scheduledSprinklerReminderCheck = onSchedule({
-    schedule: "* * * * *",
+    schedule: "*/5 * * * *",
     timeZone: "Asia/Manila",
-}, async (event) => {
+}, async () => {
+    const config = await getFirestore().doc("sprinkler_settings/config").get();
+    const now = Date.now();
+    await enqueueScheduledReminders(config.data(), now, now + REMINDER_LOOKAHEAD_MS);
+});
+
+// A change between scheduler ticks can create a reminder due before the next tick.
+exports.onSprinklerReminderSettingsChanged = onDocumentWritten(
+    { document: "sprinkler_settings/config", retry: true },
+    async (event) => {
+        const before = event.data?.before?.data();
+        const after = event.data?.after?.data();
+        if (!after || (before?.schedule === after.schedule &&
+            before?.isSprinklerAuto === after.isSprinklerAuto &&
+            before?.isIotEnabled === after.isIotEnabled &&
+            Object.hasOwn(before ?? {}, "maxTemp") === Object.hasOwn(after, "maxTemp"))) return;
+        const now = Date.now();
+        await enqueueScheduledReminders(after, now, now + REMINDER_LOOKAHEAD_MS);
+    }
+);
+
+exports.sendScheduledSprinklerReminder = onTaskDispatched({
+    retryConfig: { maxAttempts: 3, minBackoffSeconds: 60 },
+}, async (request) => {
+    const { startsAt, minutes, dueAt } = request.data ?? {};
+    if (!Number.isSafeInteger(startsAt) || !Number.isSafeInteger(dueAt) ||
+        (minutes !== 30 && minutes !== 60) || dueAt !== startsAt - minutes * 60_000) return;
+
+    const now = Date.now();
+    const expiresAt = dueAt + REMINDER_DELIVERY_WINDOW_MS;
+    if (now < dueAt || now >= expiresAt) return;
+
     const firestore = getFirestore();
-    const config = firestore.collection("sprinkler_settings").doc("config");
-    const pauseRef = firestore.collection("sprinkler_automation").doc("scheduled_pause");
-    const [configSnapshot, pauseSnapshot] = await firestore.getAll(config, pauseRef);
-    const settings = configSnapshot.data();
-    let pause = pauseSnapshot.data();
-    if (settings?.scheduledSprinklerPause || (pause && !pause.restoredAt &&
-        (Date.now() >= pause.resumeAt || !sprinklerPauseMatches(settings, pause)))) {
-        pause = await advanceScheduledSprinklerPause(firestore, config, pauseRef);
-    }
-
-    const alerts = [];
-    const scheduledAt = Date.parse(event.scheduleTime);
-    const run = nextScheduledSprinklerRun(settings, scheduledAt);
-    if (run && Date.now() < run.startsAt) {
-        if (run.minutes === 5) {
-            const requested = await requestScheduledSprinklerSkip(firestore, config, pauseRef, scheduledAt);
-            if (requested) pause = requested;
-        } else {
-            const reminder = scheduledSprinklerReminder(run);
-            if (reminder) alerts.push(reminder);
-        }
-    }
-
-    if (pause) {
-        const alert = sprinklerPauseAlert(pause);
-        if (alert) alerts.push(alert);
-    }
-    if (alerts.length === 0) return;
+    const config = await firestore.doc("sprinkler_settings/config").get();
+    const run = nextScheduledSprinklerRun(config.data(), dueAt);
+    if (run?.startsAt !== startsAt || run.minutes !== minutes) return;
+    const reminder = { ...scheduledSprinklerReminder(run), expiresAt };
 
     const admins = await getIotAdmins(firestore);
-    if (admins.length === 0 && alerts.some((alert) => alert.expiresAt !== undefined)) {
-        logger.warn("No eligible farm accounts for sprinkler pause notification");
-    }
-    await Promise.all(admins.map((admin) => sendScheduledSprinklerAlerts(firestore, admin, alerts)));
+    await Promise.all(admins.map((admin) =>
+        deliverScheduledSprinklerReminder(firestore, admin, reminder)));
 });
 
 function sprinklerNeedsLowWaterShutoff(reading) {
@@ -811,8 +791,183 @@ async function requestLowWaterShutoff(firestore, sensorRef) {
     if (waterPct !== null) logger.info("Requested sprinkler shutoff for low water", { waterPct });
 }
 
+const IOT_ALERT_SAMPLE_MAX_AGE_MS = 60_000;
+const IOT_ALERT_LIFETIME_MS = 5 * 60_000;
+const IOT_ALERT_LEASE_MS = 75_000;
+const IOT_ALERT_MAX_ATTEMPTS = 3;
+
+function iotAlertSample(data, now) {
+    const sampleMs = data?.timestamp?.toMillis?.();
+    if (!Number.isSafeInteger(sampleMs) || sampleMs > now + 5_000 ||
+        now - sampleMs > IOT_ALERT_SAMPLE_MAX_AGE_MS) return null;
+
+    function reading(field, min, max) {
+        const value = data[field];
+        if (data[`${field}Valid`] === false) return NaN;
+        const parsed = typeof value === "number" ? value :
+            typeof value === "string" && value.trim() ? Number(value) : NaN;
+        return Number.isFinite(parsed) && parsed >= min && parsed <= max ? parsed : NaN;
+    }
+
+    const temp = reading("pigBodyTemp", 0, 80);
+    const humidity = reading("ambientHumidity", 0, 100);
+    const air = reading("ambientTemp", -40, 80);
+    return [temp, humidity, air].some(Number.isFinite) ? { sampleMs, temp, humidity, air } : null;
+}
+
+function evaluateIotAlert(account, sample) {
+    return checkIotThresholds(account, sample.temp, sample.humidity,
+        Number.isFinite(sample.temp), Number.isFinite(sample.humidity), sample.air);
+}
+
+async function claimIotCrossing(firestore, admin, liveRef, sample) {
+    return firestore.runTransaction(async (transaction) => {
+        const [accountSnap, liveSnap] = await transaction.getAll(admin.ref, liveRef);
+        const account = accountSnap.data();
+        if (!account) return null;
+
+        const latest = iotAlertSample(liveSnap.data(), Date.now());
+        if (!latest || latest.sampleMs !== sample.sampleMs ||
+            latest.sampleMs <= (account.iotAlertState?.lastSampleMs ?? 0)) return account;
+
+        const result = evaluateIotAlert(account, latest);
+        if (!result || Object.keys(result.updates).length === 0) return account;
+
+        transaction.update(admin.ref, {
+            ...result.updates,
+            "iotAlertState.lastSampleMs": latest.sampleMs,
+        });
+        if (result.breaches.length > 0) {
+            const alert = admin.ref.collection("iot_alert_outbox").doc(String(latest.sampleMs));
+            transaction.create(alert, {
+                status: "pending",
+                sampleMs: latest.sampleMs,
+                expiresAtMs: latest.sampleMs + IOT_ALERT_LIFETIME_MS,
+                createdAt: FieldValue.serverTimestamp(),
+                attempts: 0,
+                breaches: result.breaches,
+            });
+        }
+
+        const state = { ...account.iotAlertState, lastSampleMs: latest.sampleMs };
+        for (const [key, value] of Object.entries(result.updates)) {
+            state[key.slice("iotAlertState.".length)] = value;
+        }
+        return { ...account, iotAlertState: state };
+    });
+}
+
+async function deliverIotThresholdAlert(firestore, uid, alertRef) {
+    const adminRef = firestore.collection("admins").doc(uid);
+    const claim = await firestore.runTransaction(async (transaction) => {
+        const row = (await transaction.get(alertRef)).data();
+        if (row?.status !== "pending") return null;
+        const now = Date.now();
+        if ((row.leaseUntil ?? 0) > now) throw new Error("Threshold alert send is leased");
+        if (now >= row.expiresAtMs || row.attempts >= IOT_ALERT_MAX_ATTEMPTS) {
+            transaction.update(alertRef, {
+                status: now >= row.expiresAtMs ? "expired" : "failed",
+                finishedAt: FieldValue.serverTimestamp(),
+                leaseUntil: FieldValue.delete(),
+            });
+            return null;
+        }
+
+        const account = await transaction.get(adminRef);
+        const preferences = account.get("notificationPreferences") || {};
+        const messages = row.breaches
+            .filter(({ preference }) => preferences[preference] !== false)
+            .map(({ message }) => message);
+        if (account.get("iotThresholds.isIotEnabled") !== true ||
+            preferences.isNotifEnabled === false || messages.length === 0) {
+            transaction.update(alertRef, {
+                status: "suppressed",
+                finishedAt: FieldValue.serverTimestamp(),
+                leaseUntil: FieldValue.delete(),
+            });
+            return null;
+        }
+
+        const attempt = row.attempts + 1;
+        transaction.update(alertRef, { attempts: attempt, leaseUntil: now + IOT_ALERT_LEASE_MS });
+        return { attempt, account, preferences, messages, expiresAtMs: row.expiresAtMs };
+    });
+    if (!claim) return;
+
+    const allowed = await filterFarmUsers([uid]);
+    const ttl = claim.expiresAtMs - Date.now();
+    let status = "suppressed";
+    let accepted = 0;
+    if (allowed.has(uid) && ttl <= 0) {
+        status = "expired";
+    } else if (allowed.has(uid)) {
+        accepted = await safeSend(uid, {
+            notification: { title: "🌡️ IoT Threshold Alert", body: claim.messages.join(" ") },
+            android: {
+                priority: "high",
+                ttl,
+                notification: {
+                    channelId: channelFor(claim.preferences, true),
+                    tag: `iot-threshold-${alertRef.id}`,
+                },
+            },
+            data: { type: "iot_threshold_alert" },
+        }, { profileData: claim.account.data(), retryTransient: true });
+        status = accepted > 0 ? "accepted" : "undeliverable";
+    }
+
+    await firestore.runTransaction(async (transaction) => {
+        const row = (await transaction.get(alertRef)).data();
+        if (row?.status !== "pending" || row.attempts !== claim.attempt) return;
+        transaction.update(alertRef, {
+            status,
+            acceptedDevices: accepted,
+            finishedAt: FieldValue.serverTimestamp(),
+            ...(accepted > 0 ? { acceptedAt: FieldValue.serverTimestamp() } : {}),
+            leaseUntil: FieldValue.delete(),
+        });
+    });
+}
+
+exports.onIotThresholdAlertCreated = onDocumentCreated({
+    document: "admins/{uid}/iot_alert_outbox/{alertId}",
+    retry: true,
+    timeoutSeconds: 60,
+}, (event) => event.data &&
+    deliverIotThresholdAlert(getFirestore(), event.params.uid, event.data.ref));
+
+exports.onSprinklerAlertCreated = onDocumentCreated({
+    document: "admins/{uid}/sprinkler_alert_outbox/{alertId}",
+    retry: true,
+    timeoutSeconds: 60,
+}, async (event) => {
+    if (!event.data) return;
+    const uid = event.params.uid;
+    const allowed = await filterFarmUsers([uid]);
+    const result = await deliverSprinklerAlert(
+        getFirestore(), uid, event.data.ref, (alert, account, ttl) => {
+            if (!allowed.has(uid)) return null;
+            return safeSend(uid, {
+                notification: { title: alert.title, body: alert.body },
+                android: {
+                    priority: "high",
+                    ttl,
+                    notification: {
+                        channelId: channelFor(account.notificationPreferences ?? {}),
+                        tag: `sprinkler-${alert.phase}-${alert.key}`,
+                    },
+                },
+                data: { type: `scheduled_sprinkler_${alert.phase}` },
+            }, { profileData: account, retryTransient: true });
+        }
+    );
+    if (result?.accepted > 0) {
+        logger.info("FCM accepted scheduled sprinkler alert", { phase: result.phase, devices: result.accepted });
+    }
+});
+
 exports.onLiveSensorUpdate = onDocumentWritten(
-    "live_sensor/latest",
+    { document: "live_sensor/latest", retry: true },
     async (event) => {
         const snapshot = event.data?.after;
         const after = snapshot?.data();
@@ -836,17 +991,12 @@ exports.onLiveSensorUpdate = onDocumentWritten(
             logger.error("Failed to update sprinkler reassessment", error);
         }
 
-        // Field names as written by the ESP32 firmware. A reading flagged
-        // invalid (sensor read failed) is treated as missing.
-        const tempAvg = after.pigBodyTempValid === false ? NaN : parseFloat(after.pigBodyTemp);
-        const humidity = after.ambientHumidityValid === false ? NaN : parseFloat(after.ambientHumidity);
-
-        const hasTemp = !Number.isNaN(tempAvg);
-        const hasHumidity = !Number.isNaN(humidity);
-        const airTemp = after.ambientTempValid === false ? NaN : parseFloat(after.ambientTemp);
-        const hasReading = hasTemp || hasHumidity || Number.isFinite(airTemp);
-        const sprinklerAlerts = scheduledSprinklerAlerts(event.data?.before?.data() || {}, after);
-        if (!hasReading && sprinklerAlerts.length === 0) return;
+        const sample = iotAlertSample(after, Date.now());
+        const sprinklerAlerts = [
+            startedSprinklerAlert(snapshot),
+            legacySprinklerSkipAlert(event.data),
+        ].filter(Boolean);
+        if (!sample && sprinklerAlerts.length === 0) return;
 
         // This runs on every ESP32 push (~8,640/day). Reading the admins on
         // every push used most of the daily Firestore read quota, so the list
@@ -854,65 +1004,20 @@ exports.onLiveSensorUpdate = onDocumentWritten(
         const cachedAdmins = await getIotAdmins(firestore);
 
         for (const cached of cachedAdmins) {
-            if (sprinklerAlerts.length > 0) {
-                try {
-                    await sendScheduledSprinklerAlerts(firestore, cached, sprinklerAlerts);
-                } catch (error) {
-                    logger.error("Failed to process scheduled sprinkler alert", error);
+            if (!sample) continue;
+            const candidate = evaluateIotAlert(cached.data, sample);
+            if (!candidate || Object.keys(candidate.updates).length === 0) continue;
+
+            try {
+                const account = await claimIotCrossing(firestore, cached, snapshot.ref, sample);
+                if (account && (account.iotAlertState?.lastSampleMs ?? 0) >=
+                    (cached.data.iotAlertState?.lastSampleMs ?? 0)) {
+                    cached.data = account;
                 }
-            }
-            if (!hasReading) continue;
-
-            const userId = cached.id;
-            let result = checkIotThresholds(cached.data, tempAvg, humidity, hasTemp, hasHumidity, airTemp);
-            if (!result) continue;
-
-            // Only when an alert state is about to change: re-read this admin
-            // fresh, so a stale cache can never send a duplicate alert or
-            // use thresholds that were just changed in the app.
-            if (Object.keys(result.updates).length > 0) {
-                const fresh = await cached.ref.get();
-                if (!fresh.exists) continue;
-                cached.data = fresh.data();
-                result = checkIotThresholds(cached.data, tempAvg, humidity, hasTemp, hasHumidity, airTemp);
-                if (!result) continue;
-            }
-
-            const { userData, prefs, updates, breaches } = result;
-
-            // Persist the new debounce state regardless of whether we send,
-            // so "over" / "under" transitions stay accurate going forward.
-            if (Object.keys(updates).length > 0) {
-                await cached.ref.update(updates);
-                // Keep the cached copy in step with what was just written.
-                const state = { ...(cached.data.iotAlertState || {}) };
-                if ("iotAlertState.tempAvg" in updates) state.tempAvg = updates["iotAlertState.tempAvg"];
-                if ("iotAlertState.humidity" in updates) state.humidity = updates["iotAlertState.humidity"];
-                if ("iotAlertState.humidityLimit" in updates) {
-                    state.humidityLimit = updates["iotAlertState.humidityLimit"];
-                }
-                if ("iotAlertState.airTemp" in updates) state.airTemp = updates["iotAlertState.airTemp"];
-                if ("iotAlertState.airTempLimit" in updates) {
-                    state.airTempLimit = updates["iotAlertState.airTempLimit"];
-                }
-                cached.data = { ...cached.data, iotAlertState: state };
-            }
-
-            if (breaches.length === 0) continue;
-
-            const body = breaches.length === 1
-                ? breaches[0]
-                : breaches.join(" ");
-
-            const sent = await safeSend(userId, {
-                notification: { title: "🌡️ IoT Threshold Alert", body },
-                android: { notification: { channelId: channelFor(prefs, true) } },
-                data: { type: "iot_threshold_alert" },
-            });
-
-            if (sent > 0) {
-                logger.info("FCM accepted IoT threshold alert", { userId, devices: sent });
+            } catch (error) {
+                logger.error("Failed to record threshold crossing", { userId: cached.id, error });
             }
         }
+        await queueSprinklerAlerts(firestore, sprinklerAlerts, cachedAdmins);
     }
 );
