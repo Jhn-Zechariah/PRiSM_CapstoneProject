@@ -1,7 +1,7 @@
 // ignore_for_file: camel_case_types
 
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:prism_app/core/widgets/build_tab_bar.dart';
 import 'package:prism_app/features/medication/presentation/components/pig_med_card.dart';
@@ -145,7 +145,7 @@ class _pig_medsState extends State<pig_meds> {
 
                         return ListView.separated(
                           itemCount: activePigs.length,
-                          separatorBuilder: (_, __) => const SizedBox(height: 12),
+                          separatorBuilder: (_, _) => const SizedBox(height: 12),
                           itemBuilder: (context, index) {
                             final pig = activePigs[index];
                             // Same palette and indexing as the other pig lists

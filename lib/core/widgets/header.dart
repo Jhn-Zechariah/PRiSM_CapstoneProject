@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 class CustomFeatureHeader extends StatelessWidget {
   final String title;
@@ -43,7 +43,7 @@ class CustomFeatureHeader extends StatelessWidget {
         ),
 
         // Safely display the trailing widget if one was provided
-        if (trailing != null) trailing!,
+        ?trailing,
       ],
     );
   }

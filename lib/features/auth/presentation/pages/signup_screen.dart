@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_svg/svg.dart';
 import 'package:prism_app/features/auth/presentation/cubits/auth_cubit.dart';
@@ -169,10 +169,12 @@ class _SignupScreenState extends State<SignupScreen> {
                       },
                     ),
                     validator: (value) {
-                      if (value == null || value.isEmpty)
+                      if (value == null || value.isEmpty) {
                         return "Please confirm your password";
-                      if (value != passwordController.text)
+                      }
+                      if (value != passwordController.text) {
                         return "Passwords do not match";
+                      }
                       return null;
                     },
                   ),

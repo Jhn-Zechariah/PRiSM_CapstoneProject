@@ -1,5 +1,5 @@
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:intl/intl.dart'; // 🔹 Added for date formatting
 import '../../../../core/widgets/error_dialog.dart';
@@ -96,8 +96,9 @@ class _MedicineIntakeDialogState extends State<MedicineIntakeDialog> {
   List<Medicine> _filteredMedicines(List<Medicine> allMedicines) {
     String targetCategory = '';
     final type = widget.intakeType.toLowerCase();
-    if (type == 'medicine') targetCategory = 'medicine';
-    else if (type == 'vitamin') targetCategory = 'vitamin';
+    if (type == 'medicine') {
+      targetCategory = 'medicine';
+    } else if (type == 'vitamin') targetCategory = 'vitamin';
     else if (type == 'vaccine') targetCategory = 'vaccine';
     return allMedicines.where((med) {
       return med.category.toLowerCase() == targetCategory && med.totalStock > 0;
@@ -127,7 +128,7 @@ class _MedicineIntakeDialogState extends State<MedicineIntakeDialog> {
     return !expiry.isBefore(today);
   }
 
-  String _formatBatch(MedicineStock batch) => '${batch.expiryDate} | (${batch.amount.round()} ${_dosageUnit})';
+  String _formatBatch(MedicineStock batch) => '${batch.expiryDate} | (${batch.amount.round()} $_dosageUnit)';
 
   DateTime? _selectedNextSchedule; // 🔹 new field, replaces parsing the text controller
 

@@ -1,6 +1,6 @@
 import 'package:prism_app/core/services/account_cache_policy.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../../core/widgets/snackbar.dart';
 import '../../../auth/presentation/cubits/profile_cubit.dart';
