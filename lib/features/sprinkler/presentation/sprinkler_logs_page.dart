@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:flutter_file_dialog/flutter_file_dialog.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:intl/intl.dart';
 import 'package:material_symbols_icons/symbols.dart';
@@ -29,6 +31,14 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
   List<SprinklerRun>? _history;
   StreamSubscription<SprinklerRead<List<SprinklerRun>>>? _historySub;
   int _historyVersion = 0;
+  ActivationMode? _modeFilter;
+  List<SprinklerRun> _todayRuns = const [];
+  bool _todayLoaded = false;
+  SprinklerRun? _latestRun;
+  StreamSubscription<SprinklerRead<List<SprinklerRun>>>? _todaySub;
+  StreamSubscription<SprinklerRead<List<SprinklerRun>>>? _latestSub;
+  DateTime? _todayStart;
+  Timer? _dayTimer;
 
   SprinklerController get _controller => widget.controller;
 
@@ -36,6 +46,16 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
   void initState() {
     super.initState();
     _watchHistory();
+    _watchSummary();
+    // Refresh "today" when the farm date changes.
+    _dayTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (_farmTodayStart() == _todayStart) return;
+      setState(() {
+        _todayRuns = const [];
+        _todayLoaded = false;
+      });
+      _watchSummary();
+    });
   }
 
   void _watchHistory() {
@@ -111,19 +131,169 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
       _offline = false;
     });
     _watchHistory();
+    _watchSummary();
+  }
+
+  DateTime _farmTodayStart() {
+    final now = sprinklerFarmTime(DateTime.now());
+    return sprinklerFarmDayStart(DateTime.utc(now.year, now.month, now.day));
+  }
+
+  void _watchSummary() {
+    final start = _farmTodayStart();
+    _todayStart = start;
+    _todaySub?.cancel();
+    _latestSub?.cancel();
+    _todaySub = _controller.repository
+        .watchRuns(
+          from: start,
+          until: start.add(const Duration(days: 1)),
+          limit: null,
+        )
+        .listen(
+          (result) {
+            if (!mounted) return;
+            setState(() {
+              _todayRuns = result.value ?? const [];
+              _todayLoaded = result.value != null;
+            });
+          },
+          onError: (Object error) {
+            debugPrint('Sprinkler today stream failed: $error');
+            if (mounted) setState(() => _todayLoaded = false);
+          },
+        );
+    _latestSub = _controller.repository
+        .watchRuns(from: null, until: null, limit: 1)
+        .listen(
+          (result) {
+            if (!mounted) return;
+            final value = result.value;
+            setState(() {
+              _latestRun = value == null || value.isEmpty ? null : value.first;
+            });
+          },
+          onError: (Object error) {
+            debugPrint('Sprinkler latest stream failed: $error');
+          },
+        );
+  }
+
+  Future<void> _exportAllLogs() async {
+    final messenger = ScaffoldMessenger.of(context);
+    void show(String message) =>
+        messenger.showSnackBar(SnackBar(content: Text(message)));
+
+    show('Preparing export…');
+    try {
+      // Wait for server data so the file isn't a partial offline copy.
+      final result = await _controller.repository
+          .watchRuns(from: null, until: null, limit: null)
+          .firstWhere((r) => !r.fromCache && r.value != null)
+          .timeout(const Duration(seconds: 15));
+      final runs = [...result.value!]
+        ..sort((a, b) => _startOf(b).compareTo(_startOf(a)));
+      if (runs.isEmpty) {
+        show('No logs to export');
+        return;
+      }
+      // The first character tells Excel the file is UTF-8.
+      final bytes = utf8.encode('﻿${_buildCsv(runs)}');
+      final stamp = DateFormat(
+        'yyyyMMdd_HHmm',
+      ).format(sprinklerFarmTime(DateTime.now()));
+            final saved = await FlutterFileDialog.saveFile(
+        params: SaveFileDialogParams(
+          data: bytes,
+          fileName: 'sprinkler_logs_$stamp.csv',
+        ),
+      );
+      if (saved != null) show('Saved ${runs.length} logs');
+    } on TimeoutException {
+      show('Could not reach the server. Check your internet and try again.');
+    } catch (error) {
+      debugPrint('Sprinkler export failed: $error');
+      show('Export failed');
+    }
+  }
+
+  String _buildCsv(List<SprinklerRun> runs) {
+    String cell(Object? value) =>
+        '"${(value ?? '').toString().replaceAll('"', '""')}"';
+    String clock(DateTime? time) => time == null
+        ? ''
+        : DateFormat('yyyy-MM-dd HH:mm:ss').format(sprinklerFarmTime(time));
+
+    final rows = <List<Object?>>[
+      [
+        'Date',
+        'Mode',
+        'Status',
+        'Time On',
+        'Time Off',
+        'Duration (sec)',
+        'Pig Temp On (°C)',
+        'Humidity On (%)',
+        'Air Temp On (°C)',
+        'Pig Temp Off (°C)',
+        'Humidity Off (%)',
+        'Air Temp Off (°C)',
+        'Stop Reason',
+      ],
+      for (final run in runs)
+        [
+          DateFormat('yyyy-MM-dd').format(sprinklerFarmTime(_startOf(run))),
+          _activationLabel(run.mode),
+          (run.completedAt ?? run.observedOffAt) == null
+              ? 'Not completed'
+              : 'Completed',
+          clock(run.startedAt),
+          clock(run.completedAt ?? run.observedOffAt),
+          run.duration?.inSeconds,
+          run.measurements.surface,
+          run.measurements.humidity,
+          run.measurements.air,
+          run.completionMeasurements.surface,
+          run.completionMeasurements.humidity,
+          run.completionMeasurements.air,
+          run.stopReason,
+        ],
+    ];
+    return rows.map((row) => row.map(cell).join(',')).join('\r\n');
   }
 
   @override
   void dispose() {
     _historySub?.cancel();
+    _todaySub?.cancel();
+    _latestSub?.cancel();
+    _dayTimer?.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final runs = _history ?? const <SprinklerRun>[];
+    final runs =
+        (_history ?? const <SprinklerRun>[])
+            .where((run) => _modeFilter == null || run.mode == _modeFilter)
+            .toList()
+          ..sort((a, b) => _startOf(b).compareTo(_startOf(a)));
     final offline = _offline;
     final failed = _historyError;
+    final total = _todayRuns.fold(
+      Duration.zero,
+      (sum, run) => sum + (run.duration ?? Duration.zero),
+    );
+    final last = _latestRun?.startedAt;
+    var lastText = '—';
+    if (last != null) {
+      final time = sprinklerFarmTime(last);
+      final isToday = DateUtils.isSameDay(
+        time,
+        sprinklerFarmTime(DateTime.now()),
+      );
+      lastText = (isToday ? DateFormat.jm() : DateFormat.MMMd()).format(time);
+    }
 
     return Scaffold(
       body: SafeArea(
@@ -157,21 +327,65 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                             child: const Text('Retry'),
                           ),
                         ),
-                      Align(
-                        alignment: AlignmentDirectional.centerStart,
-                        child: InputChip(
-                          avatar: const Icon(Symbols.calendar_month, size: 18),
-                          label: Text(
-                            _dateFilter == null
-                                ? 'Filter by date'
-                                : DateFormat.yMMMd().format(
-                                    sprinklerFarmTime(_dateFilter!),
-                                  ),
+                      Row(
+                        children: [
+                          _statCard(
+                            Symbols.water_drop,
+                            "Today's Runs",
+                            !_todayLoaded
+                                ? '—'
+                                : _todayRuns.length == 1
+                                ? '1 run'
+                                : '${_todayRuns.length} runs',
                           ),
-                          onPressed: _chooseDate,
-                          onDeleted: _dateFilter == null
-                              ? null
-                              : () => _setDate(null),
+                          _statCard(
+                            Symbols.timer,
+                            'Total Duration',
+                            _todayLoaded ? formatSprinklerDuration(total) : '—',
+                          ),
+                          _statCard(
+                            Symbols.check_circle,
+                            'Last Activated',
+                            lastText,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          spacing: 8,
+                          children: [
+                            InputChip(
+                              avatar: const Icon(
+                                Symbols.calendar_month,
+                                size: 18,
+                              ),
+                              label: Text(
+                                _dateFilter == null
+                                    ? 'Filter by date'
+                                    : DateFormat.yMMMd().format(
+                                        sprinklerFarmTime(_dateFilter!),
+                                      ),
+                              ),
+                              onPressed: _chooseDate,
+                              onDeleted: _dateFilter == null
+                                  ? null
+                                  : () => _setDate(null),
+                            ),
+                            for (final (label, mode) in const [
+                              ('All', null),
+                              ('Manual', ActivationMode.manual),
+                              ('Scheduled', ActivationMode.automatic),
+                            ])
+                              ChoiceChip(
+                                label: Text(label),
+                                selected: _modeFilter == mode,
+                                showCheckmark: false,
+                                onSelected: (_) =>
+                                    setState(() => _modeFilter = mode),
+                              ),
+                          ],
                         ),
                       ),
                       const SizedBox(height: 8),
@@ -184,12 +398,14 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                             child: Text(
                               offline || failed
                                   ? 'Sprinkler records are unavailable.'
+                                  : _modeFilter != null
+                                  ? 'No matching sprinkler records.'
                                   : _dateFilter == null
                                   ? 'No sprinkler records yet.'
                                   : 'No sprinkler records for this date.',
                             ),
                           ),
-                      ...runs.map(_runTile),
+                      ..._groupedRuns(runs),
                       if (_moreAvailable)
                         Center(
                           child: TextButton(
@@ -216,24 +432,134 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
   }
 
   Widget _runTile(SprinklerRun run) {
-    final date = sprinklerFarmTime(run.startedAt ?? run.recordedAt);
+    final theme = Theme.of(context);
     final duration = run.duration;
     return Card(
-      child: ListTile(
-        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        leading: const Icon(Symbols.water_drop),
-        title: Text(DateFormat.yMMMMd().format(date)),
-        subtitle: Text(
-          [
-            _activationLabel(run.mode),
-            formatSprinklerTime(run.startedAt),
-            if (duration != null) formatSprinklerDuration(duration),
-          ].join(' · '),
-        ),
-        trailing: const Icon(Symbols.chevron_right),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
         onTap: () => _showRunDetails(run),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(
+            children: [
+              const CircleAvatar(child: Icon(Symbols.water_drop)),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.teal.withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            _activationLabel(run.mode),
+                            style: theme.textTheme.labelSmall,
+                          ),
+                        ),
+                        Text(
+                          run.startedAt == null
+                              ? 'Unavailable'
+                              : DateFormat.jm().format(
+                                  sprinklerFarmTime(run.startedAt!),
+                                ),
+                          style: theme.textTheme.titleMedium,
+                        ),
+                        if (duration != null)
+                          Text(
+                            'Duration: ${formatSprinklerDuration(duration)}',
+                            style: theme.textTheme.bodySmall,
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      _readingSummary(run.measurements),
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              const Icon(Symbols.chevron_right),
+            ],
+          ),
+        ),
       ),
     );
+  }
+
+  DateTime _startOf(SprinklerRun run) => run.startedAt ?? run.recordedAt;
+
+  String _readingSummary(SprinklerMeasurements m) =>
+      'Pig: ${formatSprinklerReading(m.surface, ' °C')} · '
+      'Humidity: ${formatSprinklerReading(m.humidity, '%')} · '
+      'Air: ${formatSprinklerReading(m.air, ' °C')}';
+
+  Widget _statCard(IconData icon, String label, String value) => Expanded(
+    child: Card(
+      child: Padding(
+        padding: const EdgeInsets.all(8),
+        child: Column(
+          children: [
+            Icon(icon, size: 20),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(label, style: Theme.of(context).textTheme.bodySmall),
+            ),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(value, style: Theme.of(context).textTheme.titleMedium),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+
+  List<Widget> _groupedRuns(List<SprinklerRun> runs) {
+    final now = sprinklerFarmTime(DateTime.now());
+    final today = DateTime(now.year, now.month, now.day);
+    final yesterday = DateTime(now.year, now.month, now.day - 1);
+    final groups = <DateTime, List<SprinklerRun>>{};
+    for (final run in runs) {
+      final d = sprinklerFarmTime(_startOf(run));
+      groups.putIfAbsent(DateTime(d.year, d.month, d.day), () => []).add(run);
+    }
+    return [
+      for (final MapEntry(key: day, value: items) in groups.entries) ...[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 12, 4, 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '${day == today
+                      ? 'Today · '
+                      : day == yesterday
+                      ? 'Yesterday · '
+                      : ''}${DateFormat.yMMMMd().format(day)}',
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ),
+              // The oldest group may be cut off by paging, so hide its count.
+              if (!(_moreAvailable && day == groups.keys.last))
+                Text(items.length == 1 ? '1 run' : '${items.length} runs'),
+            ],
+          ),
+        ),
+        ...items.map(_runTile),
+      ],
+    ];
   }
 
   Future<void> _showRunDetails(SprinklerRun run) => showModalBottomSheet<void>(
@@ -243,13 +569,19 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
     showDragHandle: true,
     builder: (context) {
       final theme = Theme.of(context);
-      final date = sprinklerFarmTime(run.startedAt ?? run.recordedAt);
+      final date = sprinklerFarmTime(_startOf(run));
       final end = run.completedAt ?? run.observedOffAt;
       final duration = run.duration;
+      final status = end == null ? 'Not completed' : 'Completed';
+      final command = switch (run.mode) {
+        ActivationMode.manual => 'Manual trigger via App',
+        ActivationMode.automatic => 'Scheduled trigger',
+        ActivationMode.unknown => 'Unknown',
+      };
       return SafeArea(
         top: false,
         child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -264,41 +596,55 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                       ),
                     ),
                   ),
-                  IconButton(
+                  IconButton.filledTonal(
                     icon: const Icon(Symbols.close),
                     tooltip: 'Close',
                     onPressed: () => Navigator.of(context).pop(),
                   ),
                 ],
               ),
-              Text(
-                [
-                  _activationLabel(run.mode),
-                  if (duration != null) formatSprinklerDuration(duration),
-                ].join(' · '),
-                style: theme.textTheme.bodyMedium,
+              Wrap(
+                spacing: 8,
+                children: [
+                  Chip(label: Text(_activationLabel(run.mode))),
+                  if (duration != null)
+                    Chip(
+                      avatar: const Icon(Symbols.timer, size: 18),
+                      label: Text(formatSprinklerDuration(duration)),
+                    ),
+                ],
               ),
-              const SizedBox(height: 20),
+              Text(status),
+              const SizedBox(height: 16),
               _RunReadings(
                 label: 'Time activated (On)',
                 time: _detailTime(run.startedAt, date),
                 measurements: run.measurements,
                 sampledAt: run.activationSampleAt,
-              ),
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 12),
-                child: Divider(),
+                icon: Symbols.play_circle,
+                color: Colors.green,
               ),
               _RunReadings(
                 label: 'Time stopped (Off)',
                 time: _detailTime(end, date),
                 measurements: run.completionMeasurements,
                 sampledAt: run.completionSampleAt,
+                icon: Symbols.stop_circle,
+                color: Colors.red,
+                note: run.stopReason,
               ),
-              if (run.stopReason case final reason?) ...[
-                const SizedBox(height: 12),
-                Text(reason, style: theme.textTheme.bodyMedium),
-              ],
+              Row(
+                children: [
+                  Expanded(child: Text('Command: $command')),
+                  OutlinedButton(
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      _exportAllLogs();
+                    },
+                    child: const Text('Export All Logs'),
+                  ),
+                ],
+              ),
             ],
           ),
         ),
@@ -327,48 +673,115 @@ class _RunReadings extends StatelessWidget {
     required this.label,
     required this.time,
     required this.measurements,
+    required this.icon,
+    required this.color,
     this.sampledAt,
+    this.note,
   });
 
   final String label;
   final String time;
   final SprinklerMeasurements measurements;
+  final IconData icon;
+  final Color color;
   final DateTime? sampledAt;
+  final String? note;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final readings = [
-      ('Pig surface temperature', measurements.surface, ' °C'),
-      ('Humidity', measurements.humidity, '%'),
-      ('Air temperature', measurements.air, ' °C'),
+      (Symbols.savings, 'Pig Surface Temp', measurements.surface, ' °C'),
+      (Symbols.water_drop, 'Humidity', measurements.humidity, '%'),
+      (Symbols.thermostat, 'Air Temperature', measurements.air, ' °C'),
     ];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Semantics(
-          header: true,
-          child: Text(label, style: theme.textTheme.titleMedium),
-        ),
-        Text(time, style: theme.textTheme.bodyLarge),
-        if (sampledAt case final sample?)
-          Text(
-            'Historical sample at ${DateFormat('h:mm:ss a').format(sprinklerFarmTime(sample))}',
-            style: theme.textTheme.bodySmall,
+    return IntrinsicHeight(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Column(
+            children: [
+              const SizedBox(height: 12),
+              CircleAvatar(
+                radius: 16,
+                backgroundColor: color.withValues(alpha: 0.15),
+                child: Icon(icon, size: 20, color: color),
+              ),
+              Expanded(
+                child: Container(
+                  width: 2,
+                  color: theme.colorScheme.outlineVariant,
+                ),
+              ),
+            ],
           ),
-        const SizedBox(height: 8),
-        for (final (name, value, unit) in readings)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 2),
-            child: Row(
-              children: [
-                Expanded(child: Text(name)),
-                const SizedBox(width: 12),
-                Text(formatSprinklerReading(value, unit)),
-              ],
+          const SizedBox(width: 12),
+          Expanded(
+            child: Card.outlined(
+              margin: const EdgeInsets.only(bottom: 12),
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Semantics(
+                            header: true,
+                            child: Text(
+                              label,
+                              style: theme.textTheme.titleSmall,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          time,
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            color: theme.colorScheme.primary,
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (sampledAt case final sample?)
+                      Text(
+                        'Historical sample at ${DateFormat('h:mm:ss a').format(sprinklerFarmTime(sample))}',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    const Divider(),
+                    for (final (readingIcon, name, value, unit) in readings)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 3),
+                        child: Row(
+                          children: [
+                            Icon(readingIcon, size: 18),
+                            const SizedBox(width: 8),
+                            Expanded(child: Text(name)),
+                            Text(
+                              formatSprinklerReading(value, unit),
+                              style: theme.textTheme.titleSmall,
+                            ),
+                          ],
+                        ),
+                      ),
+                    if (note case final text?)
+                      Container(
+                        width: double.infinity,
+                        margin: const EdgeInsets.only(top: 8),
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(text),
+                      ),
+                  ],
+                ),
+              ),
             ),
           ),
-      ],
+        ],
+      ),
     );
   }
 }
