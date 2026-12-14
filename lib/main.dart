@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:firebase_core/firebase_core.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:material_ui/material_ui.dart';
@@ -69,6 +71,7 @@ class MyApp extends StatefulWidget {
 class _MyAppState extends State<MyApp> {
   late ThemeMode _themeMode; // 🔹 Changed to late so we can set it in initState
   final _navigatorKey = GlobalKey<NavigatorState>();
+  final _startupReady = Completer<void>();
   final pigRepo = FirebasePigRepo();
   final feedingRepo = FirestoreFeedingRecordRepo();
 
@@ -135,9 +138,13 @@ class _MyAppState extends State<MyApp> {
           navigatorKey: _navigatorKey,
           builder: (context, child) => AppUpdatePrompt(
             navigatorKey: _navigatorKey,
+            startupReady: _startupReady.future,
             child: child!,
           ),
-          home: SplashScreen(onThemeToggle: updateTheme),
+          home: SplashScreen(
+            onThemeToggle: updateTheme,
+            onNavigated: () => _startupReady.complete(),
+          ),
         ),
       ),
     );

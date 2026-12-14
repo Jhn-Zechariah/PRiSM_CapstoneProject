@@ -1,4 +1,5 @@
 const { FieldValue } = require("firebase-admin/firestore");
+const liveSensor = require("./live_sensor");
 const { confirmedRun } = require("./sprinkler_reassessment");
 
 const LIVE_MAX_AGE_MS = 60_000;
@@ -149,9 +150,9 @@ async function claimDelivery(db, adminRef, alertRef) {
         if (alert.phase === "started") {
             // Read the device log itself so this also works when the log trigger
             // is delayed or there is no Ended delivery for this account.
-            const [completed, live] = await transaction.getAll(
-                db.doc("sprinkler_logs/" + alert.key), db.doc("live_sensor/latest")
-            );
+            const [completed, live] = await Promise.all([
+                transaction.get(db.doc("sprinkler_logs/" + alert.key)), liveSensor.readLiveSensor(),
+            ]);
             if (completed.exists || startedSprinklerAlert(live, Date.now())?.key !== alert.key) {
                 transaction.update(alertRef, finalFields("suppressed"));
                 return null;

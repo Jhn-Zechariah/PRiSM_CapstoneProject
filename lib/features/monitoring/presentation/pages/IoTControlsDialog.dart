@@ -18,7 +18,7 @@ class _IoTControlsDialogState extends State<IoTControlsDialog> {
   bool isSprinklerAuto = true;
 
   // Allowed ranges for the IoT thresholds. Adjust these with your adviser.
-  static const double _minTemp = 34.0;
+  static const double _minTemp = 32.0;
   static const double _maxTempLimit = 37.0;
   static const double _minHumidity = 60.0;
   static const double _maxHumidityLimit = 70.0;
@@ -394,7 +394,7 @@ class _IoTControlsDialogState extends State<IoTControlsDialog> {
               dotColor: Colors.blue[900]!,
               label: 'Max body temperature',
               controller: _tempController,
-              hintText: '34–37 °C',
+              hintText: '32–37 °C',
               enabled: isIotEnabled,
               inputFormatters: [_decimalFormatter],
             ),

@@ -10,6 +10,7 @@ import 'package:prism_app/core/widgets/snackbar.dart';
 import '../../../../core/widgets/build_tab_bar.dart';
 import 'package:prism_app/features/dashboard/presentation/pages/Dashboard_Screen.dart';
 import 'package:prism_app/features/monitoring/data/today_readings_store.dart';
+import 'package:prism_app/features/monitoring/data/sensor_database.dart';
 import 'package:prism_app/features/monitoring/data/monitoring_history_store.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_confirmation.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_controller.dart';
@@ -489,7 +490,6 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
     return _rangeStatCount > 0 ? _rangeStatSum / _rangeStatCount : null;
   }
 
-  final FirebaseFirestore _db = FirebaseFirestore.instance;
 
   DateTime? _customStart;
   DateTime? _customEnd;
@@ -990,23 +990,15 @@ double? _holdTemp;      // average reading of the held hour
     DateTime cursor = start.subtract(const Duration(milliseconds: 1));
 
     while (true) {
-      final snapshot = await _db
-          .collection('sensor_readings_seconds')
-          .orderBy('timestamp', descending: false)
-          .where('timestamp', isGreaterThan: Timestamp.fromDate(cursor))
-          .where('timestamp', isLessThanOrEqualTo: Timestamp.fromDate(end))
-          .limit(pageSize)
-          .getForAccount()
-          .timeout(const Duration(seconds: 20));
+      final readings = await sensorHistoryPage(cursor, end, limit: pageSize);
 
       if (requestId != _rangeRequestId) return [];
 
-      if (snapshot.docs.isEmpty) {
+      if (readings.isEmpty) {
         break;
       }
 
-      for (final doc in snapshot.docs) {
-        final data = doc.data();
+      for (final data in readings) {
 
         final raw = data['pigBodyTemp'];
         final timestamp = (data['timestamp'] as Timestamp?)?.toDate();
@@ -1075,7 +1067,7 @@ double? _holdTemp;      // average reading of the held hour
         }
       }
 
-      if (snapshot.docs.length < pageSize) {
+      if (readings.length < pageSize) {
         break;
       }
     }
@@ -1202,7 +1194,7 @@ double? _holdTemp;      // average reading of the held hour
         return;
       }
 
-      QueryDocumentSnapshot<Map<String, dynamic>>? lastDocument;
+      var cursor = segmentStart.subtract(const Duration(milliseconds: 1));
 
       double? localMin;
       double? localMax;
@@ -1211,27 +1203,14 @@ double? _holdTemp;      // average reading of the held hour
       double xSum = 0;
 
       while (true) {
-        Query<Map<String, dynamic>> query = _db
-            .collection('sensor_readings_seconds')
-            .where(
-              'timestamp',
-              isGreaterThanOrEqualTo: Timestamp.fromDate(segmentStart),
-            )
-            .where('timestamp', isLessThan: Timestamp.fromDate(segmentEnd))
-            .orderBy('timestamp')
-            .limit(1000);
-
-        if (lastDocument != null) {
-          query = query.startAfterDocument(lastDocument);
-        }
-
-        final snap = await query.getForAccount().timeout(const Duration(seconds: 30));
+        final readings = await sensorHistoryPage(
+          cursor, segmentEnd.subtract(const Duration(milliseconds: 1)),
+        );
 
         if (requestId != _rangeRequestId) return;
-        if (snap.docs.isEmpty) break;
+        if (readings.isEmpty) break;
 
-        for (final doc in snap.docs) {
-          final d = doc.data();
+        for (final d in readings) {
           final ts = (d['timestamp'] as Timestamp?)?.toDate();
           final raw = d['pigBodyTemp'];
 
@@ -1255,9 +1234,9 @@ double? _holdTemp;      // average reading of the held hour
           xSum += ts.difference(start).inMilliseconds / 3600000.0;
         }
 
-        lastDocument = snap.docs.last;
+        cursor = (readings.last['timestamp'] as Timestamp).toDate();
 
-        if (snap.docs.length < 1000) break;
+        if (readings.length < 1000) break;
       }
 
       if (localCount > 0 && requestId == _rangeRequestId) {

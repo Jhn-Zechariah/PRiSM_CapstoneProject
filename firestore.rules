@@ -198,28 +198,11 @@ service cloud.firestore {
             && request.resource.data.maxTemp <= 37));
     }
     // App-side shared farm state (Dashboard_Screen.dart, today_max_service.dart)
-    // /sprinkler_state/reassessment is derived from device reports by the
-    // Admin SDK. Farm users may add only a server-timed dry confirmation.
-    function validDryConfirmation() {
-      let live = get(/databases/$(database)/documents/live_sensor/latest).data;
-      return changesOnly(['dryConfirmedAt'])
-        && request.resource.data.dryConfirmedAt == request.time
-        && resource.data.get('dryConfirmedAt', null) == null
-        && resource.data.get('pendingRunId', null) == null
-        && resource.data.get('unloggedAt', null) == null
-        && resource.data.reassessAt is timestamp
-        && resource.data.reassessAt <= request.time
-        && live.sprinkler == false
-        && live.timestamp is timestamp
-        && live.timestamp >= request.time - duration.value(30, 's')
-        && live.timestamp <= request.time + duration.value(5, 's')
-        && (live.get('lastSprinklerRunId', '') == ''
-          || live.lastSprinklerRunId == resource.data.runId);
-    }
+    // Reassessment and dry confirmations are written by the trusted backend.
     match /sprinkler_state/{doc} {
       allow read: if isFarmUser();
       allow write: if isFarmUser() && doc != 'reassessment';
-      allow update: if isFarmUser() && doc == 'reassessment' && validDryConfirmation();
+
     }
     match /sensor_memory/{doc} {
       allow read, write: if isFarmUser();

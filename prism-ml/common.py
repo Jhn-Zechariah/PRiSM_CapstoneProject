@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
@@ -90,6 +91,28 @@ def get_firebase_app():
             return firebase_admin.initialize_app()   # Application Default Credentials
         raise RuntimeError("No Firebase credentials: set FIREBASE_CREDENTIALS_JSON "
                            "or GOOGLE_APPLICATION_CREDENTIALS")
+
+
+def sensor_ref(path):
+    from firebase_admin import db
+
+    return db.reference(path, app=get_firebase_app(),
+                        url="https://prism-3cd2c-default-rtdb.firebaseio.com")
+
+
+def get_live_sensor():
+    return sensor_ref("/live_sensor/latest").get()
+
+
+def get_sensor_readings(after, limit, end=None):
+    """Read one bounded page, strictly after the cursor and before optional end."""
+    query = sensor_ref("/sensor_readings_seconds").order_by_child("timestamp")
+    query = query.start_at(int(after.timestamp() * 1000) + 1)
+    if end is not None:
+        query = query.end_at(int(end.timestamp() * 1000) - 1)
+    page = query.limit_to_first(limit).get() or {}
+    return [{**row, "timestamp": datetime.fromtimestamp(row["timestamp"] / 1000, timezone.utc),
+             "doc_id": key} for key, row in page.items()]
 
 
 def get_firestore_client():

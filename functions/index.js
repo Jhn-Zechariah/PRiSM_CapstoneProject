@@ -2,6 +2,10 @@ const { createHash } = require("node:crypto");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { onTaskDispatched } = require("firebase-functions/v2/tasks");
 const { onDocumentWritten, onDocumentCreated } = require("firebase-functions/v2/firestore");
+const { onValueWritten } = require("firebase-functions/v2/database");
+const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const liveSensor = require("./live_sensor");
+const { livePath, liveSnapshot } = liveSensor;
 const { logger } = require("firebase-functions");
 // Modular Admin SDK imports (the namespaced getAuth()/getFirestore()
 // API was removed in firebase-admin v14).
@@ -464,14 +468,16 @@ exports.dailyFarmChecks = onSchedule({
  * IoT thresholds (admins/{uid}.iotThresholds) and sends a push if a metric
  * is at or above its configured max.
  *
- * Debounce: each admin doc tracks `iotAlertState.{tempAvg|humidity|airTemp}` as a
- * boolean "currently over threshold" flag. A notification is only sent on
- * the transition from false -> true, so the user gets one alert when the
- * limit is first breached instead of one every time live_sensor updates
- * (which can be as often as every few seconds). The flag resets to false
- * once the reading drops back under the threshold, re-arming the alert
- * for the next breach.
+ * Each metric alerts on reaching its limit and re-arms only after the
+ * reading falls to or below its recovery threshold.
  */
+const TEMPERATURE_RECOVERY_C = 0.5;
+const HUMIDITY_RECOVERY_POINTS = 3;
+
+function thresholdActive(reading, limit, wasActive, margin) {
+    return wasActive ? reading > limit - margin : reading >= limit;
+}
+
 const IOT_ADMINS_CACHE_MS = 60 * 1000;
 let iotAdminsCache = null; // { fetchedAt, admins: [{ id, ref, data }] }
 
@@ -537,8 +543,8 @@ function checkIotThresholds(userData, tempAvg, humidity, hasTemp, hasHumidity, a
         typeof thresholds.maxTemp === "number" &&
         prefs.isHighTempAlert !== false
     ) {
-        const isOver = tempAvg >= thresholds.maxTemp;
         const wasOver = alertState.tempAvg === true;
+        const isOver = thresholdActive(tempAvg, thresholds.maxTemp, wasOver, TEMPERATURE_RECOVERY_C);
 
         if (isOver && !wasOver) {
             breaches.push({
@@ -557,10 +563,10 @@ function checkIotThresholds(userData, tempAvg, humidity, hasTemp, hasHumidity, a
         typeof thresholds.maxHumidity === "number" &&
         prefs.isHighHumidityAlert !== false
     ) {
-        const isOver = humidity >= thresholds.maxHumidity;
         // A newly configured limit starts its own alert cycle.
         const sameLimit = alertState.humidityLimit === thresholds.maxHumidity;
         const wasOver = sameLimit && alertState.humidity === true;
+        const isOver = thresholdActive(humidity, thresholds.maxHumidity, wasOver, HUMIDITY_RECOVERY_POINTS);
         if (!sameLimit) {
             updates["iotAlertState.humidityLimit"] = thresholds.maxHumidity;
             updates["iotAlertState.humidity"] = isOver;
@@ -582,9 +588,9 @@ function checkIotThresholds(userData, tempAvg, humidity, hasTemp, hasHumidity, a
         Number.isFinite(thresholds.maxAirTemp) &&
         prefs.isHighAirTempAlert !== false
     ) {
-        const isOver = airTemp >= thresholds.maxAirTemp;
         const sameLimit = alertState.airTempLimit === thresholds.maxAirTemp;
         const wasOver = sameLimit && alertState.airTemp === true;
+        const isOver = thresholdActive(airTemp, thresholds.maxAirTemp, wasOver, TEMPERATURE_RECOVERY_C);
         if (!sameLimit) {
             updates["iotAlertState.airTempLimit"] = thresholds.maxAirTemp;
         }
@@ -772,11 +778,11 @@ function sprinklerNeedsLowWaterShutoff(reading) {
         Number.isFinite(reading.waterPct) && reading.waterPct >= 0 && reading.waterPct <= 15;
 }
 
-async function requestLowWaterShutoff(firestore, sensorRef) {
+async function requestLowWaterShutoff(firestore) {
     const command = firestore.collection("sprinkler_command").doc("pending");
     const waterPct = await firestore.runTransaction(async (transaction) => {
         // A delayed sensor event must not stop a later run after the tank is refilled.
-        const snapshot = await transaction.get(sensorRef);
+        const snapshot = await liveSensor.readLiveSensor();
         const reading = snapshot.data();
         const age = Date.now() - snapshot.updateTime?.toMillis();
         if (!sprinklerNeedsLowWaterShutoff(reading) || !Number.isFinite(age) ||
@@ -820,9 +826,9 @@ function evaluateIotAlert(account, sample) {
         Number.isFinite(sample.temp), Number.isFinite(sample.humidity), sample.air);
 }
 
-async function claimIotCrossing(firestore, admin, liveRef, sample) {
+async function claimIotCrossing(firestore, admin, sample) {
     return firestore.runTransaction(async (transaction) => {
-        const [accountSnap, liveSnap] = await transaction.getAll(admin.ref, liveRef);
+        const [accountSnap, liveSnap] = await Promise.all([transaction.get(admin.ref), liveSensor.readLiveSensor()]);
         const account = accountSnap.data();
         if (!account) return null;
 
@@ -966,17 +972,39 @@ exports.onSprinklerAlertCreated = onDocumentCreated({
     }
 });
 
-exports.onLiveSensorUpdate = onDocumentWritten(
-    { document: "live_sensor/latest", retry: true },
+exports.confirmDryReassessment = onCall(async (request) => {
+    if (request.auth?.token.farm !== true) throw new HttpsError("permission-denied", "Farm access required");
+    const state = getFirestore().doc("sprinkler_state/reassessment");
+    await getFirestore().runTransaction(async (transaction) => {
+        const current = (await transaction.get(state)).data();
+        const live = (await liveSensor.readLiveSensor()).data();
+        const now = Date.now();
+        const age = now - live?.timestamp?.toMillis();
+        if (!current || current.dryConfirmedAt || current.pendingRunId || current.unloggedAt ||
+            !current.reassessAt || current.reassessAt.toMillis() > now ||
+            live?.sprinkler !== false || !Number.isFinite(age) || age < -5000 || age > 30000 ||
+            (live.lastSprinklerRunId && live.lastSprinklerRunId !== current.runId)) {
+            throw new HttpsError("failed-precondition", "Refresh sprinkler status before confirming");
+        }
+        transaction.update(state, { dryConfirmedAt: FieldValue.serverTimestamp() });
+    });
+});
+
+exports.onRealtimeSensorUpdate = onValueWritten(
+    { ref: livePath, instance: "prism-3cd2c-default-rtdb", region: "us-central1", retry: true },
     async (event) => {
-        const snapshot = event.data?.after;
+        const change = {
+            before: liveSnapshot(event.data.before.val()),
+            after: liveSnapshot(event.data.after.val()),
+        };
+        const snapshot = change.after;
         const after = snapshot?.data();
         if (!after) return; // doc deleted, nothing to check
 
         const firestore = getFirestore();
         if (sprinklerNeedsLowWaterShutoff(after)) {
             try {
-                await requestLowWaterShutoff(firestore, snapshot.ref);
+                await requestLowWaterShutoff(firestore);
             } catch (error) {
                 // Another live reading will retry while the sprinkler is still running.
                 logger.error("Failed to request sprinkler low-water shutoff", error);
@@ -986,7 +1014,7 @@ exports.onLiveSensorUpdate = onDocumentWritten(
         // Reuse this invocation for the countdown. A reassessment error must
         // leave the existing notification checks able to run.
         try {
-            await observeTelemetry(firestore, event.data);
+            await observeTelemetry(firestore, change);
         } catch (error) {
             logger.error("Failed to update sprinkler reassessment", error);
         }
@@ -994,7 +1022,7 @@ exports.onLiveSensorUpdate = onDocumentWritten(
         const sample = iotAlertSample(after, Date.now());
         const sprinklerAlerts = [
             startedSprinklerAlert(snapshot),
-            legacySprinklerSkipAlert(event.data),
+            legacySprinklerSkipAlert(change),
         ].filter(Boolean);
         if (!sample && sprinklerAlerts.length === 0) return;
 
@@ -1009,7 +1037,7 @@ exports.onLiveSensorUpdate = onDocumentWritten(
             if (!candidate || Object.keys(candidate.updates).length === 0) continue;
 
             try {
-                const account = await claimIotCrossing(firestore, cached, snapshot.ref, sample);
+                const account = await claimIotCrossing(firestore, cached, sample);
                 if (account && (account.iotAlertState?.lastSampleMs ?? 0) >=
                     (cached.data.iotAlertState?.lastSampleMs ?? 0)) {
                     cached.data = account;

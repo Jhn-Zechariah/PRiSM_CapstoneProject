@@ -12,7 +12,13 @@ class SplashScreen extends StatefulWidget {
   // 1. Define the parameter to receive the function from main.dart
   final Function(ThemeMode) onThemeToggle;
 
-  const SplashScreen({super.key, required this.onThemeToggle});
+  final VoidCallback onNavigated;
+
+  const SplashScreen({
+    super.key,
+    required this.onThemeToggle,
+    required this.onNavigated,
+  });
 
   @override
   SplashScreenState createState() => SplashScreenState();
@@ -56,6 +62,7 @@ class SplashScreenState extends State<SplashScreen>
     if (_navigated || !_appLoaded || !_animationDone) return;
 
     _navigated = true;
+    final onThemeToggle = widget.onThemeToggle;
 
     Navigator.pushReplacement(
       context,
@@ -71,15 +78,12 @@ class SplashScreenState extends State<SplashScreen>
             }
           },
           builder: (context, state) {
-            // 🔹 FIX: Make sure there are NO parentheses after widget.onThemeToggle!
-            // It must be passed exactly as `widget.onThemeToggle` without (true) or (false)
-
             if (state is Unauthenticated) {
-              return LandingPage(onThemeToggle: widget.onThemeToggle);
+              return LandingPage(onThemeToggle: onThemeToggle);
             }
 
             if (state is Authenticated) {
-              return AppNav(onThemeToggle: widget.onThemeToggle);
+              return AppNav(onThemeToggle: onThemeToggle);
             }
 
             return const LoadingScreen();
@@ -87,6 +91,7 @@ class SplashScreenState extends State<SplashScreen>
         ),
       ),
     );
+    widget.onNavigated();
   }
 
   @override
