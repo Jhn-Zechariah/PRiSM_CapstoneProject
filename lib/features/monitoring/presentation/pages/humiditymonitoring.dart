@@ -14,6 +14,8 @@ import 'package:prism_app/features/monitoring/data/sensor_database.dart';
 import 'package:prism_app/features/monitoring/data/monitoring_history_store.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_confirmation.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_controller.dart';
+// Change this to the real path of your Analytics page
+import 'package:prism_app/features/monitoring/presentation/pages/analytics_screen.dart';
 
 const List<String> kHumidityTimeRanges = [
   'This Month',
@@ -2023,6 +2025,8 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
                   },
                 ),
                 const SizedBox(height: 16),
+                _buildReadingsHeader(isDark),
+                const SizedBox(height: 12),
                 _buildStatusCard(isDark),
                 const SizedBox(height: 12),
                 _buildTimeRangeSelector(isDark),
@@ -2046,6 +2050,50 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
           ),
         ],
       ),
+    );
+  }
+
+  // "Current readings" title with the Analytics button on the right.
+  Widget _buildReadingsHeader(bool isDark) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Expanded(
+          child: Text(
+            'Current readings',
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.bold,
+              color: isDark ? Colors.white : Colors.black87,
+            ),
+          ),
+        ),
+        TextButton(
+          onPressed: () {
+            Navigator.push(
+              context,
+              // Change AnalyticsScreen to your real class name
+              MaterialPageRoute(
+  builder: (_) =>
+      AnalyticsScreen(controller: widget.sprinklerController),
+),
+            );
+          },
+          style: TextButton.styleFrom(foregroundColor: _textPrimary(isDark)),
+          child: const Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                'Analytics',
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+              ),
+              SizedBox(width: 6),
+              Icon(Icons.arrow_forward, size: 18),
+            ],
+          ),
+        ),
+      ],
     );
   }
 

@@ -45,8 +45,10 @@ dependencies:
   flutter_local_notifications: ^17.0.0
   sqflite: ^2.4.2+1
 
-  material_ui: any
+  # Later releases define separate types incompatible with Flutter Material.
+  material_ui: 0.0.1
   equatable: any
+  flutter_file_dialog: ^3.3.6
 dev_dependencies:
   flutter_test:
     sdk: flutter
