@@ -102,9 +102,14 @@ def make_client(cfg, monkeypatch):
 
     def _make(docs, clock=lambda: NOW, live=None, logs=()):
         fake = FakeClient()
-        fake.docs[cfg["firestore"]["readings_collection"]] = docs
+        def read_page(after, limit):
+            rows = [d.copy() for d in docs if d["timestamp"] > after][:limit]
+            fake.reads += len(rows)
+            return rows
+
+        monkeypatch.setattr("common.get_sensor_readings", read_page)
         fake.docs[cfg["firestore"]["sprinkler_logs_collection"]] = list(logs)
-        fake.single[(cfg["firestore"]["live_collection"], cfg["firestore"]["live_document"])] = live or {"sprinkler": False}
+        monkeypatch.setattr("common.get_live_sensor", lambda: live or {"sprinkler": False})
         app = api.create_app(source=api.FirestoreSource(fake, cfg), bundle=persistence_bundle(cfg),
                              clock=clock, cfg=cfg)
         return TestClient(app), fake

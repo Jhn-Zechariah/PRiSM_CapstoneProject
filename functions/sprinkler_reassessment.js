@@ -170,7 +170,7 @@ function changesFromTelemetry(current, before, sample) {
 }
 
 const stateRef = (db) => db.doc("sprinkler_state/reassessment");
-const sensorRef = (db) => db.doc("live_sensor/latest");
+const liveSensor = require("./live_sensor");
 
 async function recordCompletion(db, snapshot) {
     if (!snapshot) return;
@@ -178,7 +178,7 @@ async function recordCompletion(db, snapshot) {
     const run = createdMs === null ? null : confirmedRun(snapshot.id, snapshot.data(), createdMs);
     if (!run) return;
     await db.runTransaction(async (transaction) => {
-        const [state, live] = await transaction.getAll(stateRef(db), sensorRef(db));
+        const [state, live] = await Promise.all([transaction.get(stateRef(db)), liveSensor.readLiveSensor()]);
         const next = completeCycle(state.data() || {}, run, telemetry(live.data(), live.updateTime));
         if (!next) return;
         transaction.set(state.ref, next, { merge: true });

@@ -1,13 +1,12 @@
-"""Confirm the Firestore connection works.
+"""Check Realtime Database access and print field names and types.
 
-Reads ONE recent sensor document (plus live_sensor/latest) and prints only field
-names and value types - never values, never credentials. About 2 document reads.
+Reads the latest archived sample and the latest live report.
 
     python check_connection.py
 """
 from __future__ import annotations
 
-from common import get_firestore_client, load_config
+from common import get_live_sensor, sensor_ref
 
 
 def describe(title: str, data: dict | None):
@@ -24,16 +23,9 @@ def describe(title: str, data: dict | None):
 
 
 def main():
-    cfg = load_config()
-    fs = cfg["firestore"]
-    db = get_firestore_client()
-    print("Connected to Cloud Firestore.")
-    q = (db.collection(fs["readings_collection"])
-         .order_by(fs["timestamp_field"], direction="DESCENDING").limit(1))
-    docs = list(q.stream())
-    describe(f"{fs['readings_collection']} (latest document)", docs[0].to_dict() if docs else None)
-    snap = db.collection(fs["live_collection"]).document(fs["live_document"]).get()
-    describe(f"{fs['live_collection']}/{fs['live_document']}", snap.to_dict() if snap.exists else None)
+    page = sensor_ref("/sensor_readings_seconds").order_by_child("timestamp").limit_to_last(1).get()
+    describe("Realtime Database latest archived sample", next(iter((page or {}).values()), None))
+    describe("Realtime Database /live_sensor/latest", get_live_sensor())
 
 
 if __name__ == "__main__":

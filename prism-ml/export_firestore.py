@@ -1,11 +1,11 @@
-"""Export historical sensor readings (and sprinkler logs) from Firestore to local parquet.
+"""Export Realtime Database readings and Firestore sprinkler logs to local parquet.
 
     python export_firestore.py --start 2026-10-01                 # first export
     python export_firestore.py                                    # resume from the last exported reading
     python export_firestore.py --start 2026-10-01 --end 2026-10-08 --yes
 
 Cost control:
-  * one cheap COUNT aggregation first (about 1 read per 1,000 documents); if the export
+  * the requested time range bounds the number of 10-second slots; if the export
     would read more than `export.warn_above_docs` documents it stops unless --yes is given
   * documents are read once, in timestamp order, page by page; each page is saved
     immediately to data/real/readings_parts/, so an interrupted export resumes where it stopped
@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
-from common import AMB, HUM, PIG, REAL_PARTS_DIR, SPRINKLER_LOGS_PATH, get_firestore_client, load_config
+from common import AMB, HUM, PIG, REAL_PARTS_DIR, SPRINKLER_LOGS_PATH, get_firestore_client, get_sensor_readings, load_config
 
 
 def _local_date(s: str, tz: str) -> datetime:
@@ -32,36 +32,17 @@ def last_exported_timestamp():
     return max(pd.read_parquet(p, columns=["timestamp"])["timestamp"].max() for p in parts).to_pydatetime()
 
 
-def export_readings(db, cfg, start, end, page_size, assume_yes) -> int:
-    from google.cloud.firestore_v1.base_query import FieldFilter
-    fs = cfg["firestore"]
-    ts = fs["timestamp_field"]
-    col = db.collection(fs["readings_collection"])
-
-    def base_query(after):
-        q = col.where(filter=FieldFilter(ts, ">", after))
-        if end is not None:
-            q = q.where(filter=FieldFilter(ts, "<", end))
-        return q
-
-    n = base_query(start).count(alias="n").get()[0][0].value
-    print(f"Documents to export: {n:,} (from {start.isoformat()} to {end.isoformat() if end else 'now'})")
-    if n > cfg["export"]["warn_above_docs"] and not assume_yes:
-        print(f"WARNING: this export would read about {n:,} documents "
-              f"(more than {cfg['export']['warn_above_docs']:,}). Re-run with --yes to proceed, "
-              "or narrow --start/--end.")
-        sys.exit(2)
-    if n == 0:
-        return 0
+def export_readings(cfg, start, end, page_size, assume_yes) -> int:
+    end = end or datetime.now(timezone.utc)
+    max_slots = max(0, int((end - start).total_seconds() // 10) + 1)
+    if max_slots > cfg["export"]["warn_above_docs"] and not assume_yes:
+        sys.exit(f"This range can contain up to {max_slots:,} 10-second slots. Narrow the range or pass --yes.")
 
     REAL_PARTS_DIR.mkdir(parents=True, exist_ok=True)
     after, total = start, 0
-    while True:
-        q = base_query(after).order_by(ts).limit(page_size).select([ts, PIG, AMB, HUM])
-        rows = []
-        for d in q.stream():
-            r = d.to_dict()
-            rows.append({"timestamp": r.get(ts), PIG: r.get(PIG), AMB: r.get(AMB), HUM: r.get(HUM), "doc_id": d.id})
+    while after < end:
+        rows = get_sensor_readings(after, page_size, end=end)
+        rows = [{key: row.get(key) for key in ("timestamp", PIG, AMB, HUM, "doc_id")} for row in rows]
         if not rows:
             break
         df = pd.DataFrame(rows)
@@ -72,7 +53,7 @@ def export_readings(db, cfg, start, end, page_size, assume_yes) -> int:
         df.to_parquet(REAL_PARTS_DIR / f"readings_{int(first.timestamp())}_{int(last.timestamp())}.parquet",
                       index=False)
         total += len(df)
-        print(f"  saved {total:,}/{n:,} (up to {last.isoformat()})")
+        print(f"  saved {total:,} (up to {last.isoformat()})")
         after = last.to_pydatetime()
         if len(rows) < page_size:
             break
@@ -120,7 +101,7 @@ def main():
     end = _local_date(a.end, tz) if a.end else None
 
     db = get_firestore_client()
-    n = export_readings(db, cfg, start, end, cfg["export"]["page_size"], a.yes)
+    n = export_readings(cfg, start, end, cfg["export"]["page_size"], a.yes)
     m = export_sprinkler_logs(db, cfg)
     print(f"Done: {n:,} readings, {m:,} new sprinkler log entries ({datetime.now(timezone.utc).isoformat()})")
 

@@ -1,0 +1,36 @@
+{
+  "rules": {
+    "live_sensor": {
+      "latest": {
+        ".read": "auth != null && auth.token.farm == true",
+        ".write": "auth != null && auth.token.device == true && newData.exists()",
+        ".validate": "newData.hasChildren(['timestamp','sprinkler','receivedAt']) && newData.child('timestamp').isString() && newData.child('sprinkler').isBoolean() && newData.child('receivedAt').val() == now"
+      }
+    },
+    "sensor_readings_seconds": {
+      ".indexOn": [
+        "timestamp"
+      ],
+      ".read": "auth != null && auth.token.farm == true && query.orderByChild == 'timestamp' && query.limitToFirst != null && query.limitToFirst <= 1000",
+      "$slot": {
+        ".write": "auth != null && auth.token.device == true && newData.exists()",
+        ".validate": "$slot.matches(/^s[0-9]{10}$/) && newData.child('timestamp').isNumber() && $slot == 's' + (newData.child('timestamp').val() / 1000) && (newData.child('pigBodyTemp').isNumber() || newData.child('ambientTemp').isNumber() || newData.child('ambientHumidity').isNumber())",
+        "timestamp": {
+          ".validate": "newData.isNumber()"
+        },
+        "pigBodyTemp": {
+          ".validate": "newData.isNumber()"
+        },
+        "ambientTemp": {
+          ".validate": "newData.isNumber()"
+        },
+        "ambientHumidity": {
+          ".validate": "newData.isNumber()"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    }
+  }
+}
