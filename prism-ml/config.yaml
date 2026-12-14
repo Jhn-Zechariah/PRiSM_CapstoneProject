@@ -16,9 +16,6 @@ project:
   random_seed: 42
 
 firestore:
-  readings_collection: sensor_readings_seconds   # one doc per 10-second slot, field "timestamp" (Timestamp, UTC)
-  live_collection: live_sensor
-  live_document: latest                          # holds the current "sprinkler" boolean
   sprinkler_logs_collection: sprinkler_logs      # one doc per finished run: timestamp (start), durationSec, type
   timestamp_field: timestamp
 

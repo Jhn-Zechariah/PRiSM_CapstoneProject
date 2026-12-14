@@ -50,6 +50,15 @@ class AppUpdateRelease {
   final String sha256Hex;
 }
 
+class AppUpdateDownloadException implements Exception {
+  const AppUpdateDownloadException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class AppUpdateService {
   static const _manifestUrl = String.fromEnvironment('PRISM_UPDATE_MANIFEST_URL');
   static const _networkTimeout = Duration(seconds: 20);
@@ -102,8 +111,17 @@ class AppUpdateService {
 
     try {
       final response = await _get(client, release.apkUrl);
+      if (response.statusCode == HttpStatus.notFound) {
+        throw const AppUpdateDownloadException(
+          'The release APK could not be found (HTTP 404). '
+          'Check that update.json links to the uploaded APK.',
+        );
+      }
       if (response.statusCode != HttpStatus.ok) {
-        throw HttpException('Unable to download the update.');
+        throw AppUpdateDownloadException(
+          'The release server returned HTTP ${response.statusCode}. '
+          'Try again or check that the APK is publicly downloadable.',
+        );
       }
 
       final total = response.contentLength;
@@ -131,11 +149,16 @@ class AppUpdateService {
       }
 
       if (received == 0 || (total != null && received != total)) {
-        throw const FormatException('The APK download is incomplete.');
+        throw const AppUpdateDownloadException(
+          'The APK download was incomplete. Try again on a stable connection.',
+        );
       }
       final checksum = await sha256.bind(partial.openRead()).first;
       if (checksum.toString() != release.sha256Hex) {
-        throw const FormatException('The APK checksum does not match.');
+        throw const AppUpdateDownloadException(
+          'The APK failed verification. The publisher must check that '
+          'update.json contains the SHA-256 of the uploaded APK.',
+        );
       }
 
       await partial.rename('${updates.path}/$fileName');

@@ -115,18 +115,14 @@ class HealthResponse(BaseModel):
 
 # ----------------------------------------------------------------------------- Firestore access
 class FirestoreSource:
-    """The only place that talks to Firestore. Every method is a bounded query."""
+    """Bounded RTDB sensor reads and Firestore sprinkler log queries."""
 
     def __init__(self, client, cfg: dict):
         self.client, self.fs = client, cfg["firestore"]
 
     def readings_after(self, after: datetime, limit: int) -> list[dict]:
-        from google.cloud.firestore_v1.base_query import FieldFilter
-        ts = self.fs["timestamp_field"]
-        q = (self.client.collection(self.fs["readings_collection"])
-             .where(filter=FieldFilter(ts, ">", after))
-             .order_by(ts).limit(limit))
-        return [d.to_dict() for d in q.stream()]
+        from common import get_sensor_readings
+        return get_sensor_readings(after, limit)
 
     def sprinkler_logs_after(self, after: datetime, limit: int = 50) -> list[dict]:
         from google.cloud.firestore_v1.base_query import FieldFilter
@@ -137,8 +133,9 @@ class FirestoreSource:
         return [d.to_dict() for d in q.stream()]
 
     def live(self) -> dict | None:
-        snap = self.client.collection(self.fs["live_collection"]).document(self.fs["live_document"]).get()
-        return snap.to_dict() if snap.exists else None
+        from common import get_live_sensor
+
+        return get_live_sensor()
 
 
 def _utc(ts) -> datetime:
@@ -317,8 +314,8 @@ def create_app(source: FirestoreSource | None = None, bundle: dict | None = None
                 w = state["window"]
                 w.refresh()
             except Exception as e:
-                print(f"[api] firestore refresh failed: {type(e).__name__}")
-                body = {"status": "firestore_error", "message": "Could not read sensor data from Firestore.",
+                print(f"[api] sensor refresh failed: {type(e).__name__}")
+                body = {"status": "firestore_error", "message": "Could not read farm data from Firebase.",
                         "generated_at": clock(), "disclaimer": cfg["risk"]["disclaimer"]}
                 return JSONResponse(PredictResponse(**body).model_dump(mode="json"), status_code=503)
             body = PredictResponse(**compute_prediction(w.rows, w.logs, w.live_on, state["bundle"],

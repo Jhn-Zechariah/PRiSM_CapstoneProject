@@ -10,11 +10,15 @@ class AppUpdatePrompt extends StatefulWidget {
   const AppUpdatePrompt({
     super.key,
     required this.navigatorKey,
+    required this.startupReady,
     required this.child,
+    this.updates,
   });
 
   final GlobalKey<NavigatorState> navigatorKey;
+  final Future<void> startupReady;
   final Widget child;
+  final AppUpdateService? updates;
 
   @override
   State<AppUpdatePrompt> createState() => _AppUpdatePromptState();
@@ -22,7 +26,7 @@ class AppUpdatePrompt extends StatefulWidget {
 
 class _AppUpdatePromptState extends State<AppUpdatePrompt>
     with WidgetsBindingObserver {
-  final _updates = AppUpdateService();
+  late final _updates = widget.updates ?? AppUpdateService();
   bool _checking = false;
   int? _dismissedBuild;
 
@@ -35,10 +39,16 @@ class _AppUpdatePromptState extends State<AppUpdatePrompt>
       return;
     }
 
+    unawaited(_startAfterSplash());
+  }
+
+  Future<void> _startAfterSplash() async {
+    await widget.startupReady;
+    if (!mounted) return;
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_check());
-    });
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      await _check();
+    }
   }
 
   @override
@@ -104,6 +114,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   String? _error;
 
   Future<void> _download() async {
+    if (_working) return;
     setState(() {
       _working = true;
       _progress = null;
@@ -117,7 +128,16 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           if (mounted) setState(() => _progress = progress);
         },
       );
-      if (mounted) setState(() => _fileName = name);
+      if (!mounted) return;
+      _fileName = name;
+      await _install(name);
+    } on AppUpdateDownloadException catch (error) {
+      debugPrint('PRiSM update download failed: ${error.message}');
+      if (mounted) setState(() => _error = error.message);
+    } on TimeoutException {
+      const message = 'The update download timed out. Try again on a stable connection.';
+      debugPrint('PRiSM update download timed out.');
+      if (mounted) setState(() => _error = message);
     } catch (error) {
       debugPrint('PRiSM update download failed (${error.runtimeType}).');
       if (mounted) {
@@ -153,7 +173,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           switch (error.code) {
             case 'INSTALL_PERMISSION_REQUIRED':
               _error = 'Allow installs from PRiSM in Android Settings, then '
-                  'return here and tap Install update again.';
+                  'return here and tap Retry installation.';
             case 'INVALID_UPDATE':
               _fileName = null;
               _error = 'The APK is missing or does not match this update. '
@@ -201,8 +221,8 @@ class _UpdateDialogState extends State<_UpdateDialog> {
             ] else if (fileName == null) ...[
               Text('Version ${widget.release.versionName}'),
               if (notes.isNotEmpty) ...[const SizedBox(height: 8), Text(notes)],
-            ] else
-              const Text('Install the update in Android, then reopen PRiSM.'),
+            ] else if (_working)
+              const Text('Opening Android installer…'),
             if (_error case final message?) ...[
               const SizedBox(height: 12),
               Text(
@@ -222,9 +242,9 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               onPressed: fileName == null ? _download : () => _install(fileName),
               child: Text(
                 fileName != null
-                    ? 'Install update'
+                    ? 'Retry installation'
                     : _error == null
-                    ? 'Download'
+                    ? 'Download and update'
                     : 'Retry download',
               ),
             ),

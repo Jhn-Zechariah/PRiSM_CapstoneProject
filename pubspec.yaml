@@ -2,7 +2,7 @@ name: prism_app
 description: "A new Flutter project."
 publish_to: 'none'
 
-version: 1.0.0+4
+version: 1.1.0+9
 
 environment:
   sdk: ^3.11.0
@@ -25,6 +25,7 @@ dependencies:
   # Firebase Suite
   firebase_core: ^3.10.1
   firebase_auth: ^5.5.0
+  firebase_database: ^11.3.10
   cloud_firestore: ^5.6.2
   firebase_messaging: ^15.2.2
 

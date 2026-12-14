@@ -1,6 +1,7 @@
 import 'package:prism_app/core/services/account_cache_policy.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
+import 'sensor_database.dart';
 import 'package:http/http.dart' as http;
 import 'package:prism_app/features/dashboard/presentation/pages/Dashboard_Screen.dart';
 
@@ -83,7 +84,7 @@ class TodayReadingsStore {
 
   // On the same WiFi as the ESP32 the readings come from its SD card
   // (GET /history), which costs no Firestore reads. Anywhere else, or if
-  // the ESP32 does not answer properly, they come from Firestore.
+  // the ESP32 does not answer properly, they come from Realtime Database.
   static Future<List<TodayReading>> _fetch(
     DateTime after, {
     DateTime? upTo,
@@ -96,7 +97,7 @@ class TodayReadingsStore {
             : fromEsp32.where((r) => !r.ts.isAfter(upTo)).toList();
       }
     }
-    return _fetchFromFirestore(after, upTo: upTo);
+    return _fetchFromCloud(after, upTo: upTo);
   }
 
   // Returns null when the ESP32 cannot give a complete answer.
@@ -142,47 +143,26 @@ class TodayReadingsStore {
       }
       return null;
     } catch (e) {
-      debugPrint('[TodayReadings] ESP32 /history failed, using Firestore: $e');
+      debugPrint('[TodayReadings] ESP32 /history failed, using Realtime Database: $e');
       return null;
     }
   }
 
-  static Future<List<TodayReading>> _fetchFromFirestore(
+  static Future<List<TodayReading>> _fetchFromCloud(
     DateTime after, {
     DateTime? upTo,
   }) async {
     final out = <TodayReading>[];
-    QueryDocumentSnapshot<Map<String, dynamic>>? lastPageDocument;
-
+    var cursor = after;
+    final end = upTo ?? DateTime.now();
     while (true) {
-      Query<Map<String, dynamic>> query = FirebaseFirestore.instance
-          .collection('sensor_readings_seconds')
-          .where('timestamp', isGreaterThan: Timestamp.fromDate(after));
-      if (upTo != null) {
-        query = query.where(
-          'timestamp',
-          isLessThanOrEqualTo: Timestamp.fromDate(upTo),
-        );
+      final page = await sensorHistoryPage(cursor, end);
+      for (final reading in page) {
+        final ts = (reading['timestamp'] as Timestamp).toDate();
+        out.add(TodayReading(ts, reading));
       }
-      query = query.orderBy('timestamp', descending: false).limit(1000);
-
-      if (lastPageDocument != null) {
-        query = query.startAfterDocument(lastPageDocument);
-      }
-
-      final snap = await query.getForAccount();
-
-      for (final doc in snap.docs) {
-        final d = doc.data();
-        final ts = (d['timestamp'] as Timestamp?)?.toDate();
-        if (ts == null) continue;
-        out.add(TodayReading(ts, d));
-      }
-
-      if (snap.docs.isNotEmpty) lastPageDocument = snap.docs.last;
-      if (snap.docs.length < 1000) break;
+      if (page.length < 1000) return out;
+      cursor = out.last.ts;
     }
-
-    return out;
   }
 }

@@ -35,6 +35,8 @@ class SprinklerController extends ChangeNotifier {
   SprinklerAdvice? advice;
   DryingCycle cycle = const DryingCycle();
   SprinklerRun? _latestWet;
+  SprinklerRun? _latestStartedRun;
+  SprinklerRun? get latestStartedRun => isActive ? _latestStartedRun : null;
   SprinklerRun? activeRun;
   DateTime? _legacyObservedOnAt;
   String? _cycleBeforeLegacyActivation;
@@ -111,6 +113,8 @@ class SprinklerController extends ChangeNotifier {
           (snapshot) {
             if (!isActive || version != _subscriptionVersion) return;
             _recentCurrent = !snapshot.fromCache && snapshot.value != null;
+            _latestStartedRun = snapshot.value?.where((run) => run.startedAt != null &&
+                (run.appliedWater || run.status == RunStatus.observed)).firstOrNull;
             _latestWet = snapshot.value
                 ?.where((run) => run.appliedWater || run.status == RunStatus.observed)
                 .firstOrNull;
@@ -121,6 +125,7 @@ class SprinklerController extends ChangeNotifier {
             debugPrint('Could not read latest sprinkler operations: $error');
             _recentCurrent = false;
             _latestWet = null;
+            _latestStartedRun = null;
             _refresh();
           },
         );

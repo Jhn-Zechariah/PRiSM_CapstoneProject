@@ -14,6 +14,8 @@ import '../../../../core/widgets/text.dart';
 import '../../../auth/presentation/cubits/profile_cubit.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_database/firebase_database.dart';
+import 'package:prism_app/features/monitoring/data/sensor_database.dart';
 import '../../../../core/services/ml_service.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:prism_app/features/monitoring/data/today_max_service.dart';
@@ -58,22 +60,7 @@ String currentHourKey() {
 // ─────────────────────────────────────────────
 // LiveSensorService — SINGLE shared poller for live sensor data.
 //
-// Replaces the old pattern where Dashboard, Temperature, and Humidity each
-// ran their own Timer.periodic + http.getForAccount() against the ESP32. Now there's
-// exactly ONE polling loop system-wide:
-//
-//   1. Try the ESP32's local HTTP endpoint first (fast, ~50-200ms, zero
-//      Firestore cost). Works whenever the phone is on the same LAN as
-//      the ESP32.
-//   2. If that fails (phone is on mobile data / different WiFi / ESP32
-//      unreachable), fall back to a Firestore snapshot listener on
-//      live_sensor/latest — which the ESP32 pushes to every 10s. This
-//      works from anywhere with internet.
-//
-// All three screens read from this service's ValueNotifiers instead of
-// fetching themselves. This cuts redundant LAN calls 3x -> 1x and ensures
-// Firestore reads (when away from home) only happen once system-wide
-// instead of once per open screen.
+// Monitoring screens share a LAN poller and a cloud fallback at /live_sensor/latest.
 // ─────────────────────────────────────────────
 
 class _LiveLifecycle with WidgetsBindingObserver {
@@ -104,37 +91,18 @@ class LiveSensorService {
   }
 
   static Timer? _timer;
-  static StreamSubscription<DocumentSnapshot>? _firestoreSub;
+  static final _liveRef = sensorDatabase.ref('live_sensor/latest');
+  static StreamSubscription<DatabaseEvent>? _liveSub;
   static StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
   static bool _started = false;
   static bool _paused = false;
   static final _LiveLifecycle _lifecycle = _LiveLifecycle();
 
-  // Staleness is judged against the PHONE's own clock at the moment a
-  // reading is received (LAN response or Firestore snapshot) — never
-  // against the ESP32's embedded 'timestamp' field. That field comes from
-  // the ESP32's NTP sync; if NTP fails at boot the firmware falls back to
-  // sending "1970-01-01T00:00:00Z" forever, which used to make every
-  // reading look decades old and the sensor permanently "offline" even
-  // though it kept pushing fresh data every few seconds.
-  //
-  // Kept at 15s (above the 10s ESP32 update and poll interval) so a
-  // missed/offline reading is reflected within about one cycle. NOTE: this only controls
-  // how fast the badge flips to "Sensor Offline" — flipping back to
-  // "Sensor Online" already happens the instant any reading arrives, with
-  // no waiting period. If plugging the sensor back in doesn't bring the
-  // badge back online, no reading is arriving at all (check the
-  // [LiveSensorService] debugPrint logs to see whether the LAN poll or the
-  // Firestore fallback is the one failing).
   // Require 2 consecutive failed checks before showing Sensor Offline.
   static const int _maxConsecutiveFailures = 2;
   static int _consecutiveFailures = 0;
 
-  /// How old the 'timestamp' field on a one-shot Firestore GET is allowed
-  /// to be before it's trusted as proof the sensor is currently live. A
-  /// plain .getForAccount() (unlike a LAN response or a listener's change event)
-  /// just returns whatever is currently stored, so this is what actually
-  /// catches the "ESP32 unplugged, doc frozen" case for that path.
+  /// Maximum age of the server receipt time for a cloud reading.
   static const int _oneShotGetFreshnessLimitSeconds = 30;
 
   /// Wall-clock time this phone last actually received a reading.
@@ -144,19 +112,19 @@ class LiveSensorService {
   static DateTime? _lastLanOkAt;
 
   /// True while the phone is on the same WiFi as the ESP32, so data can be
-  /// read from it directly instead of from Firestore.
+  /// read from it directly instead of from Realtime Database.
   static bool get isOnLan =>
       _lastLanOkAt != null &&
       DateTime.now().difference(_lastLanOkAt!).inSeconds <= 30;
 
-  /// When the Firestore listener last delivered a fresh snapshot. While this
+  /// When the Realtime Database listener last delivered a fresh snapshot. While this
   /// is recent, polls skip the one-shot GET.
   static DateTime? _lastListenerEventAt;
 
   /// ESP32 pushes every 10s; allows for one push of upload latency.
   static const int _listenerFreshSeconds = 20;
 
-  /// Latest raw sensor JSON, however it was sourced (LAN or Firestore).
+  /// Latest raw sensor JSON, however it was sourced (LAN or Realtime Database).
   /// Screens listen to this directly via ValueListenableBuilder.
   static final ValueNotifier<Map<String, dynamic>?> latestData = ValueNotifier(
     null,
@@ -228,8 +196,8 @@ class LiveSensorService {
     _paused = true;
     _timer?.cancel();
     _timer = null;
-    _firestoreSub?.cancel();
-    _firestoreSub = null;
+    _liveSub?.cancel();
+    _liveSub = null;
     _lastListenerEventAt = null;
     _sprinklerCmdSub?.cancel();
     _sprinklerCmdSub = null;
@@ -249,29 +217,11 @@ class LiveSensorService {
   /// could start while the first is still resolving and race it.
   static bool _polling = false;
 
-  /// Age (in seconds) of a Firestore-sourced reading's own 'timestamp'
-  /// field, vs. the phone's wall clock. Null if there's no usable
-  /// timestamp. Used to tell a genuinely fresh reading apart from "this is
-  /// just whatever was last stored," which a plain .getForAccount() or the first
-  /// event after a listener (re)subscribe can both hand back even when the
-  /// ESP32 has been unplugged for hours.
   static int? _dataAgeSeconds(Map<String, dynamic>? data) {
-    final ts = data?['timestamp'];
-    DateTime? t;
-    if (ts is Timestamp) {
-      t = ts.toDate();
-    } else if (ts is String) {
-      t = DateTime.tryParse(ts);
-    }
-    // Missing, unparseable, or NTP-failed (1970) timestamp = unknown age.
-    if (t == null || t.year < 2020) {
-      debugPrint(
-        '[LiveSensorService] timestamp unusable: raw=$ts parsed=$t '
-        '(null = missing/unparseable, year<2020 = ESP32 NTP failed)',
-      );
-      return null;
-    }
-    return DateTime.now().toUtc().difference(t.toUtc()).inSeconds;
+    final receivedAt = data?['receivedAt'];
+    if (receivedAt is! int) return null;
+    final age = DateTime.now().millisecondsSinceEpoch - receivedAt;
+    return age < -5000 ? null : age ~/ 1000;
   }
 
   static Future<void> _poll() async {
@@ -289,7 +239,7 @@ class LiveSensorService {
   static Future<void> _pollOnce() async {
     final requestUid = AccountCachePolicy.currentUid;
     // Check real internet reachability IN PARALLEL with the LAN attempt,
-    // instead of only after LAN + Firestore both fail. Updates the badge
+    // instead of only after LAN + Realtime Database both fail. Updates the badge
     // almost immediately instead of waiting behind ~8s of other timeouts.
     final internetCheckFuture = _hasRealInternet();
     final sw = Stopwatch()..start();
@@ -302,7 +252,7 @@ class LiveSensorService {
 
     Map<String, dynamic>? data;
 
-    // 1. LAN first — fastest path, zero Firestore read cost.
+    // 1. LAN first — fastest path, zero Realtime Database read cost.
     try {
       final response = await http
           .get(Uri.parse('http://$esp32Ip/sensor'))
@@ -337,57 +287,45 @@ class LiveSensorService {
       connectionStatus.value = "Live";
       _lastLanOkAt = DateTime.now();
       _markOnline(data, fromLan: true);
-      // On LAN the Firestore listener only costs a read per ESP32 push.
-      await _detachFirestoreFallback();
+      // Detach from the cloud while LAN readings are available.
+      await _detachCloudFallback();
       return;
     }
 
     // Listener is already delivering fresh pushes — a one-shot GET would
     // just pay a second read for the same document.
-    if (_firestoreSub != null &&
+    if (_liveSub != null &&
         _lastListenerEventAt != null &&
         DateTime.now().difference(_lastListenerEventAt!).inSeconds <=
             _listenerFreshSeconds) {
-      debugPrint('[LiveSensorService] Firestore listener fresh — skipping GET');
+      debugPrint('[LiveSensorService] Realtime Database listener fresh — skipping GET');
       return;
     }
 
-    // 2. LAN failed — try a direct one-shot Firestore read first. Some
-    // networks silently throttle or kill long-lived streaming connections
-    // (which the snapshot listener below depends on) while still letting
-    // discrete short HTTPS request/response calls through fine — exactly
-    // like the ESP32's own pushes, which always succeed on the same kind
-    // of network. A plain .getForAccount() is a single request/response, so it isn't
-    // affected by that.
-    //
-    // Unlike a LAN response or a listener's change event, a one-shot .getForAccount()
-    // is NOT proof the sensor is live right now — it just returns whatever
-    // document is currently stored, even if it's hours old (e.g. the ESP32
-    // got unplugged). So this path — and only this path — has to check the
-    // document's own 'timestamp' field for actual recency before trusting
-    // it. Threshold is generous (well above the ~3-7s push interval) to
-    // tolerate normal network/round-trip delay without false negatives.
+    // A get and the first listener event can both return an old reading.
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null || user.uid != requestUid) return;
     try {
-      final doc = await FirebaseFirestore.instance
-          .collection('live_sensor')
-          .doc('latest')
-          .getForAccount(const GetOptions(source: Source.server))
-          .timeout(const Duration(seconds: 3));
-      final d = doc.data();
+      final token = await user.getIdTokenResult();
+      if (_paused || user.uid != AccountCachePolicy.currentUid) return;
+      if (token.claims?['farm'] != true) {
+        await _detachCloudFallback();
+        await _checkStaleness();
+        return;
+      }
+      _attachCloudFallbackIfNeeded();
+      final value = AccountCachePolicy.allowsUid(user.uid)
+          ? (await _liveRef.get().timeout(const Duration(seconds: 3))).value
+          : await getSensorDataFromServer('live_sensor/latest');
+      if (_paused || user.uid != AccountCachePolicy.currentUid) return;
+      final d = value is Map ? Map<String, dynamic>.from(value) : null;
       final ageSeconds = _dataAgeSeconds(d);
-      debugPrint(
-        '[LiveSensorService] Firestore GET returned after ${sw.elapsedMilliseconds} ms | '
-        'fromCache=${doc.metadata.isFromCache} | '
-        'raw timestamp=${d?['timestamp']} (${d?['timestamp'].runtimeType}) | '
-        'age=${ageSeconds}s | limit=${_oneShotGetFreshnessLimitSeconds}s',
-      );
       if (d != null &&
           ageSeconds != null &&
           ageSeconds <= _oneShotGetFreshnessLimitSeconds) {
         debugPrint(
-          '[LiveSensorService] Firestore one-shot GET OK (age ${ageSeconds}s)',
+          '[LiveSensorService] Realtime Database one-shot GET OK (age ${ageSeconds}s)',
         );
-        _attachFirestoreFallbackIfNeeded(); // keep it warm in case it does work
         _markOnline(d);
         return;
       } else if (d != null && ageSeconds != null) {
@@ -398,7 +336,6 @@ class LiveSensorService {
           '[LiveSensorService] stale doc (age ${ageSeconds}s) — '
           'ESP32 not pushing, marking Offline',
         );
-        _attachFirestoreFallbackIfNeeded();
         final hasNet = await _hasRealInternet();
         connectionStatus.value = hasNet ? "Live" : "No Connection";
         sensorStatus.value = "Sensor Offline";
@@ -406,99 +343,76 @@ class LiveSensorService {
         SensorMemory.lastSensorStatus = "Sensor Offline";
         return;
       } else if (d != null) {
-        // ageSeconds == null (missing/1970 timestamp): age unknown, so
+        // ageSeconds == null (invalid server receipt time): age unknown, so
         // fall through to the failure counter below.
         debugPrint(
           '[LiveSensorService] doc has unusable timestamp — treating as no data',
         );
       }
     } catch (e) {
-      debugPrint('[LiveSensorService] Firestore one-shot GET failed: $e');
+      debugPrint('[LiveSensorService] Realtime Database one-shot GET failed: $e');
     }
 
-    // 3. One-shot GET also failed/returned nothing — ensure the Firestore
-    // listener is attached anyway (free extra coverage if the network
-    // allows it after all), then fall back to the staleness check.
-    _attachFirestoreFallbackIfNeeded();
+    if (_paused || user.uid != AccountCachePolicy.currentUid) return;
     await _checkStaleness();
   }
 
-  static Future<void> _detachFirestoreFallback() async {
-    if (_firestoreSub == null) return;
+  static Future<void> _detachCloudFallback() async {
+    if (_liveSub == null) return;
     debugPrint(
-      '[LiveSensorService] LAN reachable — detaching Firestore listener',
+      '[LiveSensorService] LAN reachable — detaching Realtime Database listener',
     );
-    await _firestoreSub?.cancel();
-    _firestoreSub = null;
+    await _liveSub?.cancel();
+    _liveSub = null;
     _lastListenerEventAt = null;
   }
 
-  static void _attachFirestoreFallbackIfNeeded() {
-    if (_paused) return;
-    if (_firestoreSub != null) return;
-    debugPrint('[LiveSensorService] attaching Firestore fallback listener');
-    _firestoreSub = FirebaseFirestore.instance
-        .collection('live_sensor')
-        .doc('latest')
-        .snapshotsForAccount()
-        .listen(
-          (snap) {
-            if (!snap.exists) {
-              debugPrint('[LiveSensorService] Firestore snapshot: doc missing');
-              return;
-            }
-            final data = snap.data();
-            if (data == null) return;
-            // The FIRST snapshot delivered right after (re)subscribing is
-            // just "whatever is currently stored," not proof of a fresh
-            // write — same trap as the one-shot GET above. Only trust it
-            // if the doc's own timestamp is actually recent, otherwise a
-            // reattach right after the ESP32 gets unplugged would still
-            // flash "Online" once using the stale last-known reading.
+  static void _attachCloudFallbackIfNeeded() {
+    if (_paused || !AccountCachePolicy.canUseCache) return;
+    if (_liveSub != null) return;
+    debugPrint('[LiveSensorService] attaching Realtime Database fallback listener');
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    _liveSub = _liveRef.onValue.listen(
+          (event) {
+            if (_paused || uid == null || FirebaseAuth.instance.currentUser?.uid != uid) return;
+            final value = event.snapshot.value;
+            if (value is! Map) return;
+            final data = Map<String, dynamic>.from(value);
             final ageSeconds = _dataAgeSeconds(data);
             if (ageSeconds == null ||
                 ageSeconds > _oneShotGetFreshnessLimitSeconds) {
               debugPrint(
-                '[LiveSensorService] Firestore snapshot stale (age ${ageSeconds}s) — ignoring',
+                '[LiveSensorService] Realtime Database snapshot stale (age ${ageSeconds}s) — ignoring',
               );
               return;
             }
             debugPrint(
-              '[LiveSensorService] Firestore snapshot received (age ${ageSeconds}s)',
+              '[LiveSensorService] Realtime Database snapshot received (age ${ageSeconds}s)',
             );
             _lastListenerEventAt = DateTime.now();
-            _markOnline(data, forRecommendation: !snap.metadata.isFromCache);
+            _markOnline(data);
           },
           onError: (e) {
-            // A Firestore stream that hits an error (auth token refresh,
-            // transient network blip, etc.) terminates for good — it will
-            // never deliver another snapshot. Previously this left
-            // _firestoreSub pointing at that dead subscription forever,
-            // so the fallback was never re-attached. If LAN also wasn't
-            // reachable at that moment, no data source was left at all
-            // and the app got stuck "offline" permanently after the
-            // first hiccup. Clearing it here lets the next _poll() tick
-            // (every 5s) resubscribe automatically.
-            debugPrint('[LiveSensorService] Firestore listener error: $e');
-            _firestoreSub = null;
+            // The next poll can reattach a failed listener.
+            debugPrint('[LiveSensorService] Realtime Database listener error: $e');
+            _liveSub = null;
           },
           onDone: () {
-            debugPrint('[LiveSensorService] Firestore listener closed');
-            _firestoreSub = null;
+            debugPrint('[LiveSensorService] Realtime Database listener closed');
+            _liveSub = null;
           },
         );
   }
 
   /// Only call this once a reading is already known to be live: a LAN
   /// response is live by construction (a dead ESP32 wouldn't answer at
-  /// all), while Firestore-sourced data must first pass the
+  /// all), while Realtime Database-sourced data must first pass the
   /// [_dataAgeSeconds] freshness check at the call site.
   static void _markOnline(
     Map<String, dynamic> data, {
     bool fromLan = false,
     bool forRecommendation = true,
   }) {
-    debugPrint('[LiveSensorService] _markOnline data=$data');
 
     // Any successful reading immediately resets failed attempts.
     _consecutiveFailures = 0;
@@ -559,10 +473,10 @@ class LiveSensorService {
       '$_consecutiveFailures consecutive failed checks',
     );
 
-    // Allow Firestore listener to reconnect on the next poll.
+    // Allow Realtime Database listener to reconnect on the next poll.
     if (hasNet) {
-      await _firestoreSub?.cancel();
-      _firestoreSub = null;
+      await _liveSub?.cancel();
+      _liveSub = null;
     }
   }
 
@@ -630,8 +544,8 @@ class LiveSensorService {
   static void stop() {
     _timer?.cancel();
     _timer = null;
-    _firestoreSub?.cancel();
-    _firestoreSub = null;
+    _liveSub?.cancel();
+    _liveSub = null;
     _connectivitySub?.cancel();
     _connectivitySub = null;
     _sprinklerCmdSub?.cancel();
@@ -666,14 +580,15 @@ class SprinklerMemory {
           .collection('sprinkler_state')
           .doc('latest')
           .set({
-            'lastActivated': lastActivated,
-            'date': date,
+            if (activatedAt != null) 'lastActivated': lastActivated,
+            if (activatedAt != null) 'date': date,
             'duration': duration,
             'status': status,
+            if (activatedAt != null) 'lastStartedAt': Timestamp.fromDate(activatedAt!),
             'activatedAt': activatedAt != null
                 ? Timestamp.fromDate(activatedAt!)
                 : null,
-          });
+          }, SetOptions(merge: true));
     } catch (e) {
       debugPrint('Error saving sprinkler state: $e');
     }
@@ -1161,6 +1076,7 @@ class _DashboardScreenState extends State<DashboardScreen>
 
   DateTime? _sprinklerActivatedAt;
   Timer? _durationTimer;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _sprinklerStateSubscription;
   bool _sprinklerMemoryLoaded = false;
   bool _sprinklerJustToggled = false;
   // ignore: unused_field, prefer_final_fields
@@ -1216,11 +1132,46 @@ class _DashboardScreenState extends State<DashboardScreen>
     LiveSensorService.connectionStatus.addListener(_onConnectionStatusChanged);
     LiveSensorService.sensorStatus.addListener(_onSensorStatusChanged);
 
+    _sprinklerStateSubscription = FirebaseFirestore.instance
+        .doc('sprinkler_state/latest')
+        .snapshotsForAccount()
+        .listen(_onSharedSprinklerState, onError: (Object error) {
+          debugPrint('Error watching sprinkler state: $error');
+        });
     _initializeData();
+  }
+
+  void _onSharedSprinklerState(DocumentSnapshot<Map<String, dynamic>> snapshot) {
+    final data = snapshot.data();
+    if (!mounted || data == null) return;
+    final activeAt = (data['activatedAt'] as Timestamp?)?.toDate();
+    final startedAt = activeAt ?? (data['lastStartedAt'] as Timestamp?)?.toDate();
+    final previous = _lastActivationAt;
+    if (startedAt != null && previous != null &&
+        startedAt.millisecondsSinceEpoch ~/ 1000 < previous.millisecondsSinceEpoch ~/ 1000) {
+      return;
+    }
+    setState(() {
+      _sprinklerMemoryLoaded = true;
+      _lastActivationAt = startedAt ?? previous;
+      _lastActivated = data['lastActivated'] as String? ?? _lastActivated;
+      _date = data['date'] as String? ?? _date;
+      _duration = data['duration'] as String? ?? _duration;
+      // Keep command controls driven by the live relay and its notifier.
+      if (LiveSensorService.latestData.value == null) {
+        _sprinklerStatus = data['status'] as String? ?? _sprinklerStatus;
+      }
+      if (activeAt != null && data['status'] == 'ON') {
+        if (_sprinklerActivatedAt != activeAt) _startDurationTimer(activeAt);
+      } else {
+        _stopDurationTimer();
+      }
+    });
   }
 
   @override
   void dispose() {
+    _sprinklerStateSubscription?.cancel();
     _durationTimer?.cancel();
     _toggleTimer?.cancel();
     _hourlyRefreshTimer?.cancel();
@@ -1364,7 +1315,7 @@ class _DashboardScreenState extends State<DashboardScreen>
       _waterStatus = data['waterStatus'] as String? ?? _waterStatus;
 
       // AMG8833 thermal pixels come from the ESP32 /sensor endpoint (LAN) or
-      // from live_sensor/latest in Firestore (fallback). Only the newest frame
+      // from live_sensor/latest in Realtime Database (fallback). Only the newest frame
       // is kept; no thermal history is stored.
       final rawThermalPixels = data['thermalPixels'];
       if (rawThermalPixels is List && rawThermalPixels.length == 64) {
@@ -1406,10 +1357,7 @@ class _DashboardScreenState extends State<DashboardScreen>
         _sprinklerStatus = newVal ? "ON" : "OFF";
         if (!newVal && _sprinklerActivatedAt != null) {
           _stopDurationTimer(keepDuration: true);
-          SprinklerMemory.duration = _duration;
-          SprinklerMemory.status = "OFF";
-          SprinklerMemory.activatedAt = null;
-          SprinklerMemory.save();
+          // Observing another device's relay change must not overwrite its run.
         }
       });
     }
@@ -1419,13 +1367,6 @@ class _DashboardScreenState extends State<DashboardScreen>
       final now = DateTime.now();
       final timeStr = DateFormat('h:mm a').format(now); // e.g. 6:00 PM
       final dateStr = DateFormat('MMM dd').format(now);
-
-      SprinklerMemory.lastActivated = timeStr;
-      SprinklerMemory.date = dateStr;
-      SprinklerMemory.duration = '0s';
-      SprinklerMemory.status = "ON";
-      SprinklerMemory.activatedAt = now;
-      SprinklerMemory.save();
 
       setState(() {
         _lastActivated = timeStr;
@@ -1481,7 +1422,7 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
   Future<void> _initializeData() async {
-    await Future.wait([SensorMemory.load(), SprinklerMemory.load()]);
+    await SensorMemory.load();
     SensorMemory.resetIfNewDay();
 
     if (!mounted) return;
@@ -1505,35 +1446,7 @@ class _DashboardScreenState extends State<DashboardScreen>
       if (SensorMemory.lastAirTempMaxToday > 0) {
         _airTempMaxToday = SensorMemory.lastAirTempMaxToday;
       }
-
-      if (SprinklerMemory.lastActivated != "--") {
-        _lastActivated = SprinklerMemory.lastActivated;
-      }
-      if (SprinklerMemory.date != "--") _date = SprinklerMemory.date;
-      if (SprinklerMemory.duration != "--") {
-        _duration = SprinklerMemory.duration;
-      }
-      _sprinklerStatus = SprinklerMemory.status;
-      _sprinklerMemoryLoaded = true;
-
-      if (SprinklerMemory.activatedAt != null && !_sprinklerJustToggled) {
-        _localIsActivated = SprinklerMemory.status == "ON";
-      }
     });
-
-    // Resume duration timer if sprinkler was ON when app closed
-    if (SprinklerMemory.activatedAt != null && _durationTimer == null) {
-      _sprinklerActivatedAt = SprinklerMemory.activatedAt;
-      _durationTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!mounted) return;
-        final e = DateTime.now().difference(SprinklerMemory.activatedAt!);
-        final m = e.inMinutes;
-        final s = e.inSeconds % 60;
-        final d = m > 0 ? '${m}m ${s}s' : '${s}s';
-        SprinklerMemory.duration = d;
-        setState(() => _duration = d);
-      });
-    }
 
     // Apply whatever the shared service already has, in case it fetched
     // before this screen's listeners were attached.
@@ -2441,7 +2354,12 @@ class _DashboardScreenState extends State<DashboardScreen>
           ),
           const SizedBox(width: 5),
           Expanded(
-            child: _buildSprinklerInfoCard(isDark),
+            child: widget.sprinklerController == null
+                ? _buildSprinklerInfoCard(isDark)
+                : ListenableBuilder(
+                    listenable: widget.sprinklerController!,
+                    builder: (_, _) => _buildSprinklerInfoCard(isDark),
+                  ),
           ),
         ],
       ),
@@ -2526,6 +2444,28 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
     Widget _buildSprinklerInfoCard(bool isDark) {
+    final controller = widget.sprinklerController;
+    final run = controller?.latestStartedRun;
+    final loggedStart = run?.startedAt?.toLocal();
+    final activeStart = controller?.activeRun?.startedAt?.toLocal() ??
+        (_localIsActivated ? _sprinklerActivatedAt : null);
+    var start = _lastActivationAt;
+    if (activeStart != null && (start == null || activeStart.isAfter(start))) {
+      start = activeStart;
+    }
+    var duration = _duration;
+    // Device logs and live telemetry use whole seconds. A phone command can
+    // carry milliseconds for the same run.
+    if (loggedStart != null && (start == null ||
+        loggedStart.millisecondsSinceEpoch ~/ 1000 >= start.millisecondsSinceEpoch ~/ 1000)) {
+      start = loggedStart;
+      final elapsed = run?.duration;
+      if (elapsed != null && run?.status != RunStatus.inProgress) {
+        duration = elapsed.inMinutes > 0
+            ? '${elapsed.inMinutes}m ${elapsed.inSeconds % 60}s'
+            : '${elapsed.inSeconds}s';
+      }
+    }
     const accent = Color(0xFF1E88E5);
     final muted = isDark ? Colors.white60 : const Color(0xFF707070);
 
@@ -2584,17 +2524,13 @@ class _DashboardScreenState extends State<DashboardScreen>
           ),
           stat(
             "Last Activated Time",
-            _lastActivationAt == null
-                ? _lastActivated
-                : DateFormat('h:mm a').format(_lastActivationAt!),
+            start == null ? _lastActivated : DateFormat('h:mm a').format(start),
           ),
           stat(
             "Last Activated Date",
-            _lastActivationAt == null
-                ? _date
-                : DateFormat('MMM dd').format(_lastActivationAt!),
+            start == null ? _date : DateFormat('MMM dd').format(start),
           ),
-          stat("Duration", _duration),
+          stat("Duration", duration),
         ],
       ),
     );

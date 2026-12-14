@@ -75,13 +75,13 @@ python retrain.py --phase 2                # 8. retrain (see "Retraining workflo
 `train.py` also accepts `--data real` and `--data combined`. Combined training weights real
 rows by `training.sample_weight_real` (default 3x).
 
-## Data and schema (unchanged; the ESP32 and the app keep using it)
+## Sensor and sprinkler data
 
-| Collection | Fields used | Notes |
+| Data source | Fields used | Notes |
 |---|---|---|
-| `sensor_readings_seconds/s<epoch>` | `timestamp` (Firestore Timestamp, UTC), `pigBodyTemp`, `ambientTemp`, `ambientHumidity` | One doc per 10-second slot. An invalid sensor's field is omitted. |
-| `live_sensor/latest` | `sprinkler` (bool) | Current sprinkler state, read by the API |
-| `sprinkler_logs/<auto>` | `timestamp` (run **start**), `durationSec` | Written after each run ends |
+| Realtime Database `/sensor_readings_seconds/s<epoch>` | `timestamp` (Unix milliseconds), `pigBodyTemp`, `ambientTemp`, `ambientHumidity` | One reading per 10-second slot. An invalid sensor's field is omitted. |
+| Realtime Database `/live_sensor/latest` | `sprinkler` (bool) | Current sprinkler state, read by the API |
+| Firestore `sprinkler_logs/<id>` | `timestamp` (run **start**), `durationSec` | Written after each run ends |
 
 Assumptions:
 - `pigBodyTemp` is the hottest of the AMG8833's 64 pixels, after the firmware's −3.11 °C
@@ -225,7 +225,7 @@ During the transition, requests without an `Authorization` header may use
 
 **Read budget.** A cold start reads the last hour once (~360 docs). After that, each
 refresh reads only the docs newer than the last one seen (~5 per 45 s), plus
-`live_sensor/latest` (1), plus `sprinkler_logs` every 5 minutes. Answers are cached for
+one Realtime Database read of `/live_sensor/latest`, plus `sprinkler_logs` every 5 minutes. Answers are cached for
 `api.cache_ttl_s` (45 s), so any number of phones share one refresh. If the service sits
 idle for longer than the window, it re-seeds the hour rather than reading the whole gap.
 Predictions are never written anywhere.
