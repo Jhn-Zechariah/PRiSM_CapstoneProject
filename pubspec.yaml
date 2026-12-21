@@ -48,7 +48,8 @@ dependencies:
   # Later releases define separate types incompatible with Flutter Material.
   material_ui: 0.0.1
   equatable: any
-  flutter_file_dialog: ^3.3.6
+  # Versions 3.1 and newer require Dart 3.12.
+  flutter_file_dialog: 3.0.3
 dev_dependencies:
   flutter_test:
     sdk: flutter

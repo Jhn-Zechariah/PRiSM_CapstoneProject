@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:prism_app/core/services/account_cache_policy.dart';
 import 'package:prism_app/features/dashboard/presentation/pages/Dashboard_Screen.dart';
 import 'package:prism_app/features/monitoring/data/monitoring_history_store.dart';
+import 'package:prism_app/features/monitoring/data/sensor_database.dart';
 import 'package:prism_app/features/monitoring/data/today_readings_store.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_controller.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_formatting.dart';
@@ -76,7 +77,7 @@ const _temperature = _Sensor(
   liveKey: 'pigBodyTemp', validKey: 'pigBodyTempValid',
   minKey: 'min', maxKey: 'max', sumKey: 'sum', countKey: 'count',
   color: Color(0xFFC94A3B),
-  prefLow: 34, prefHigh: 37, axisLow: 30, axisHigh: 40,
+  prefLow: 32, prefHigh: 37, axisLow: 30, axisHigh: 40,
   validLow: 0, validHigh: 80,
 );
 
@@ -262,46 +263,78 @@ Future<_Data> _loadData(
     sums[s]!.putIfAbsent(i, _Stats.new).add(lo, hi, total, n);
   }
 
-  final currentHour = DateTime(now.year, now.month, now.day, now.hour);
-  final lastHour = limit.isBefore(currentHour) ? limit : currentHour;
-  final firstHour = DateTime(
-    data.from.year,
-    data.from.month,
-    data.from.day,
-    data.from.hour,
-  );
-
-  // Completed hours come from the hourly summaries.
-  final summaries = await MonitoringHistoryStore.hourly(firstHour, limit);
-  for (var h = firstHour;
-      h.isBefore(lastHour);
-      h = h.add(const Duration(hours: 1))) {
-    final mid = h.add(const Duration(minutes: 30));
-    // Skip hours that fall outside the chosen range.
-    if (mid.isBefore(data.from) || mid.isAfter(limit)) continue;
-    final m = summaries[h.millisecondsSinceEpoch];
-    if (m == null) continue;
-    for (final s in _sensors) {
-      final lo = (m[s.minKey] as num?)?.toDouble();
-      final hi = (m[s.maxKey] as num?)?.toDouble();
-      final total = (m[s.sumKey] as num?)?.toDouble();
-      final n = (m[s.countKey] as num?)?.toInt() ?? 0;
-      if (lo == null || hi == null || total == null || n <= 0) continue;
-      add(s, mid, lo, hi, total, n);
+  void addRaw(DateTime timestamp, Map<String, dynamic> reading) {
+    for (final sensor in _sensors) {
+      final value = sensor.read(reading);
+      if (value != null) add(sensor, timestamp, value, value, value, 1);
     }
   }
 
-  // The current hour has no summary yet, so use today's raw readings.
-  if (!limit.isBefore(currentHour)) {
-    final readings = await TodayReadingsStore.readingsAfter(
-      currentHour.subtract(const Duration(milliseconds: 1)),
-    );
-    for (final r in readings) {
-      if (r.ts.isBefore(data.from) || r.ts.isAfter(data.to)) continue;
-      for (final s in _sensors) {
-        final v = s.read(r.data);
-        if (v != null) add(s, r.ts, v, v, v, 1);
+  const hour = Duration(hours: 1);
+  const tick = Duration(milliseconds: 1);
+  final currentHour = DateTime(now.year, now.month, now.day, now.hour);
+  final firstHour = DateTime(from.year, from.month, from.day, from.hour);
+  final historyEnd = limit.isBefore(currentHour) ? limit : currentHour;
+
+  // Read adjacent gaps together. The archive uses an exclusive cursor and
+  // inclusive upper bound, so convert the chart's [start, end) range.
+  Future<void> fillFromArchive(DateTime start, DateTime end) async {
+    var cursor = start.subtract(tick);
+    final through = end.subtract(tick);
+    const pageSize = 1000;
+    while (true) {
+      final page = await sensorHistoryPage(cursor, through, limit: pageSize);
+      for (final reading in page) {
+        final timestamp = (reading['timestamp'] as Timestamp).toDate();
+        addRaw(timestamp, reading);
+        cursor = timestamp;
       }
+      if (page.length < pageSize) return;
+    }
+  }
+
+  if (from.isBefore(historyEnd)) {
+    final summaries = await MonitoringHistoryStore.hourly(firstHour, historyEnd);
+    DateTime? gapStart;
+    for (var h = firstHour; h.isBefore(historyEnd); h = h.add(hour)) {
+      final nextHour = h.add(hour);
+      final summary = summaries[h.millisecondsSinceEpoch];
+      if (h.isBefore(from) || nextHour.isAfter(historyEnd) || summary == null) {
+        gapStart ??= h.isBefore(from) ? from : h;
+        continue;
+      }
+      if (gapStart != null) {
+        await fillFromArchive(gapStart, h);
+        gapStart = null;
+      }
+      final midpoint = h.add(const Duration(minutes: 30));
+      for (final s in _sensors) {
+        final lo = (summary[s.minKey] as num?)?.toDouble();
+        final hi = (summary[s.maxKey] as num?)?.toDouble();
+        final total = (summary[s.sumKey] as num?)?.toDouble();
+        final n = (summary[s.countKey] as num?)?.toInt() ?? 0;
+        if (lo == null || hi == null || total == null || n <= 0) continue;
+        add(s, midpoint, lo, hi, total, n);
+      }
+    }
+    if (gapStart != null) await fillFromArchive(gapStart, historyEnd);
+  }
+
+  final liveStart = from.isAfter(currentHour) ? from : currentHour;
+  if (range == 3 && liveStart.isBefore(limit)) {
+    await fillFromArchive(liveStart, limit);
+  } else if (range != 3 && !limit.isBefore(liveStart) && liveStart.isBefore(to)) {
+    // The shared store can serve the open hour from the ESP32 on the LAN.
+    final readings = await TodayReadingsStore.readingsAfter(
+      liveStart.subtract(tick),
+    );
+    for (final reading in readings) {
+      if (reading.ts.isBefore(liveStart) ||
+          !reading.ts.isBefore(to) ||
+          reading.ts.isAfter(limit)) {
+        continue;
+      }
+      addRaw(reading.ts, reading.data);
     }
   }
 
