@@ -106,14 +106,14 @@ _SprinklerPresentation _resolveSprinklerPresentation({
   );
 }
 
-/// Full standalone sprinkler control card.
+/// Full sprinkler control card.
 ///
-/// Dashboard, Temperature Monitoring and Humidity Monitoring embed
-/// [SprinklerInlineControl] inside their white status cards so the date and
-/// action stay beside the readings. Status is confirmed from fresh ESP32
-/// telemetry through [controller]; the notifier only supplies the requested
-/// state (for example STARTING or STOPPING while waiting for the device to
-/// apply a command).
+/// Dashboard embeds [SprinklerInlineControl] inside its live reading card.
+/// Temperature and Humidity Monitoring place this card below the readings so
+/// the sprinkler has its own labelled action area. Status is confirmed from
+/// fresh ESP32 telemetry through [controller]; the notifier only supplies the
+/// requested state (for example STARTING or STOPPING while waiting for the
+/// device to apply a command).
 class SprinklerControlCard extends StatefulWidget {
   const SprinklerControlCard({
     super.key,
@@ -230,86 +230,117 @@ class _SprinklerControlCardState extends State<SprinklerControlCard> {
       ),
     );
 
+    final detailBlock = ExcludeSemantics(
+      child: showNotice
+          ? Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: bg,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: fg.withValues(alpha: 0.22)),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 1),
+                    child: Icon(
+                      state == SprinklerControlState.notResponding
+                          ? Icons.error_outline_rounded
+                          : Icons.info_outline_rounded,
+                      size: 16,
+                      color: fg,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(child: detailText),
+                ],
+              ),
+            )
+          : detailText,
+    );
+
+    final iconBadge = Container(
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Icon(Symbols.shower, size: 20, color: fg),
+    );
+
+    final titleAndStatus = Semantics(
+      container: true,
+      excludeSemantics: true,
+      label: 'Sprinkler status: $label. $detail',
+      child: Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        runSpacing: 4,
+        children: [
+          Text(
+            'Sprinkler',
+            style: PrismText.cardTitle.copyWith(color: c.textPrimary),
+          ),
+          StatusPill(label: label, tone: tone, dense: true),
+        ],
+      ),
+    );
+
     return Semantics(
       container: true,
       child: PrismCard(
         padding: const EdgeInsets.all(14),
         accent: fg,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Semantics(
-              container: true,
-              excludeSemantics: true,
-              label: 'Sprinkler status: $label. $detail',
-              child: Row(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            if (constraints.maxWidth < 560) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: bg,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Icon(Symbols.shower, size: 20, color: fg),
+                  Row(
+                    children: [
+                      iconBadge,
+                      const SizedBox(width: 10),
+                      Expanded(child: titleAndStatus),
+                    ],
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      'Sprinkler',
-                      style: PrismText.cardTitle.copyWith(color: c.textPrimary),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  StatusPill(label: label, tone: tone, dense: true),
+                  const SizedBox(height: 10),
+                  detailBlock,
+                  const SizedBox(height: 12),
+                  actionButton,
                 ],
-              ),
-            ),
-            const SizedBox(height: 12),
-            actionButton,
-            const SizedBox(height: 10),
-            // Feedback and notices sit below the button so they never cover
-            // the readings above or shift the button out from under the tap.
-            ExcludeSemantics(
-              child: showNotice
-                  ? Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 8,
-                      ),
-                      decoration: BoxDecoration(
-                        color: bg,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: fg.withValues(alpha: 0.22)),
-                      ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.only(top: 1),
-                            child: Icon(
-                              state == SprinklerControlState.notResponding
-                                  ? Icons.error_outline_rounded
-                                  : Icons.info_outline_rounded,
-                              size: 16,
-                              color: fg,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Expanded(child: detailText),
-                        ],
-                      ),
-                    )
-                  : detailText,
-            ),
-          ],
+              );
+            }
+
+            return Row(
+              children: [
+                iconBadge,
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      titleAndStatus,
+                      const SizedBox(height: 6),
+                      detailBlock,
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                SizedBox(width: 200, child: actionButton),
+              ],
+            );
+          },
         ),
       ),
     );
   }
 }
 
-/// Red "Activate" / green "Active" action (or the fuller labels used by the
+/// Red "Activate" / green "Stop" action (or the fuller labels used by the
 /// shared card) with a spinner while a command is being sent.
 class _SprinklerActionButton extends StatelessWidget {
   const _SprinklerActionButton({
@@ -331,9 +362,10 @@ class _SprinklerActionButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.prism;
-    const activateRed = Color(0xFFD32F2F);
-    const activeGreen = Color(0xFF2E7D32);
-    final buttonHeight = compact ? 44.0 : 50.0;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final actionFg = isDark ? const Color(0xFF0B1A2B) : Colors.white;
+    final buttonBg = buttonOn ? c.success : c.danger;
+    final buttonHeight = compact ? 48.0 : 50.0;
     final spinnerSize = compact ? 16.0 : 18.0;
     final iconSize = compact ? 17.0 : 20.0;
 
@@ -343,8 +375,8 @@ class _SprinklerActionButton extends StatelessWidget {
       child: FilledButton(
         onPressed: loading ? null : onPressed,
         style: FilledButton.styleFrom(
-          backgroundColor: buttonOn ? activeGreen : activateRed,
-          foregroundColor: Colors.white,
+          backgroundColor: buttonBg,
+          foregroundColor: actionFg,
           disabledBackgroundColor: c.surfaceAlt,
           disabledForegroundColor: c.textSecondary,
           elevation: 0,
@@ -370,9 +402,9 @@ class _SprinklerActionButton extends StatelessWidget {
               )
             else
               Icon(
-                buttonOn ? Icons.check_circle : Icons.shower,
+                buttonOn ? Icons.stop_circle : Icons.shower,
                 size: iconSize,
-                color: Colors.white,
+                color: actionFg,
               ),
             const SizedBox(width: 5),
             Flexible(
@@ -398,7 +430,7 @@ class _SprinklerActionButton extends StatelessWidget {
   }
 }
 
-/// Compact sprinkler button used inside the Temperature status card so the
+/// Compact sprinkler button used inside the Dashboard status card so the
 /// control stays on the right side of the reading, below the date. Transient
 /// notices appear directly below the button instead of covering readings.
 class SprinklerInlineControl extends StatefulWidget {
@@ -462,7 +494,7 @@ class _SprinklerInlineControlState extends State<SprinklerInlineControl> {
     final buttonOn = presentation.buttonOn;
     final actionLabel = widget.loading
         ? 'Sending...'
-        : (buttonOn ? 'Active' : 'Activate');
+        : (buttonOn ? 'Stop' : 'Activate');
     final actionHint = widget.loading
         ? 'Sending your command'
         : (buttonOn

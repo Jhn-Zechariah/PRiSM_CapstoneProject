@@ -199,14 +199,6 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
   DateTime? _sprinklerActivatedAt;
 
   double? _currentTemp;
-  double? _currentAmbient;
-
-  static double? _ambientOf(Map data) {
-    if (data['ambientTempValid'] == false) return null;
-    final a = (data['ambientTemp'] as num?)?.toDouble();
-    if (a == null || a < -40 || a > 80) return null;
-    return a;
-  }
 
   // static: keeps today's collected data across navigating away from and
   // back to this screen — same pattern as the Humidity screen. These used
@@ -578,7 +570,6 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
       if (_sensorStatus == "Sensor Offline" ||
           _connectionStatus == "No Connection") {
         _currentTemp = null;
-        _currentAmbient = null;
       }
     });
   }
@@ -592,7 +583,6 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
     if (LiveSensorService.sensorStatus.value == "Sensor Offline") return;
     final data = LiveSensorService.latestData.value;
     if (data == null) return;
-    _currentAmbient = _ambientOf(data);
     if ((data['pigBodyTempValid'] as bool? ?? true) == false) return;
     final t = (data['pigBodyTemp'] as num?)?.toDouble();
     if (t == null || t < 0 || t > 80) return;
@@ -1350,10 +1340,9 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
     // If sensor is offline, remove the live temperature immediately.
     // This also prevents stale latestData from putting the old value back.
     if (LiveSensorService.sensorStatus.value == "Sensor Offline") {
-      if (_currentTemp != null || _currentAmbient != null) {
+      if (_currentTemp != null) {
         setState(() {
           _currentTemp = null;
-          _currentAmbient = null;
         });
       }
       return;
@@ -1362,25 +1351,22 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
     final data = LiveSensorService.latestData.value;
 
     if (data == null) {
-      if (_currentTemp != null || _currentAmbient != null) {
+      if (_currentTemp != null) {
         setState(() {
           _currentTemp = null;
-          _currentAmbient = null;
         });
       }
       return;
     }
 
-    final ambient = _ambientOf(data);
     final tempValid = data['pigBodyTempValid'] as bool? ?? true;
 
     if (!tempValid) {
       debugPrint('[Temperature] Invalid thermal sensor live reading.');
 
-      if (_currentTemp != null || _currentAmbient != ambient) {
+      if (_currentTemp != null) {
         setState(() {
           _currentTemp = null;
-          _currentAmbient = ambient;
         });
       }
       return;
@@ -1389,10 +1375,9 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
     final tempLive = (data['pigBodyTemp'] as num?)?.toDouble();
 
     if (tempLive == null || tempLive < 0 || tempLive > 80) {
-      if (_currentTemp != null || _currentAmbient != ambient) {
+      if (_currentTemp != null) {
         setState(() {
           _currentTemp = null;
-          _currentAmbient = ambient;
         });
       }
       return;
@@ -1400,7 +1385,6 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
 
     setState(() {
       _currentTemp = tempLive;
-      _currentAmbient = ambient;
       _lastUpdated = DateTime.now();
       _isLoading = false;
       _addLivePoint(tempLive, data);
@@ -1785,11 +1769,18 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
                       ],
                       const PrismSectionHeader(
                         title: 'Current readings',
-                        subtitle:
-                            'Live pig surface temperature, air temperature and sprinkler status',
+                        subtitle: 'Live pig surface temperature',
                       ),
                       const SizedBox(height: 12),
                       _buildStatusCard(isDark),
+                      const SizedBox(height: 12),
+                      SprinklerControlCard(
+                        controller: widget.sprinklerController,
+                        desiredState: sprinklerNotifier,
+                        loading: _isSprinklerLoading,
+                        activatedAt: _sprinklerActivatedAt,
+                        onPressed: _confirmSprinkler,
+                      ),
                       const SizedBox(height: 20),
                       const PrismSectionHeader(
                         title: 'History',
@@ -1882,10 +1873,7 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
                 icon: const Icon(Icons.summarize_outlined, size: 18),
                 label: const Text(
                   'Report',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                  ),
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
                 ),
               ),
             ),
@@ -1915,11 +1903,10 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
           )
         : MonitoringSeverity.normal;
     final statusLabel = hasReading ? monitoringSeverityLabel(severity) : '';
-    final guidance = !hasReading
-        ? 'Preferred range: $preferredRange.'
+    final pigHint = !hasReading
+        ? ''
         : switch (severity) {
-            MonitoringSeverity.normal =>
-              'Normal — within the preferred range ($preferredRange).',
+            MonitoringSeverity.normal => '',
             MonitoringSeverity.low =>
               'Low — below the preferred range ($preferredRange). Keep the pig warm and check the sensor.',
             MonitoringSeverity.elevated =>
@@ -1945,111 +1932,53 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
         : (hasReading
               ? (statusLabel.isEmpty ? 'Live' : statusLabel)
               : 'No reading');
-    final now = DateTime.now();
-    final dateLabel = DateFormat('MMM d, yyyy').format(now);
 
-    final hasAir = _currentAmbient != null;
-    final airRange = monitoringPreferredRangeText(
-      MonitoringThresholds.airTempLow,
-      MonitoringThresholds.airTempHigh,
-      '°C',
-    );
-    final airSeverity = hasAir
-        ? monitoringSeverityFor(
-            _currentAmbient!,
-            low: MonitoringThresholds.airTempLow,
-            high: MonitoringThresholds.airTempHigh,
-            elevatedMargin: 3,
-            criticalMargin: 6,
-          )
-        : MonitoringSeverity.normal;
-    final airLabel = hasAir ? monitoringSeverityLabel(airSeverity) : '';
-    final airTone = hasAir
-        ? switch (airSeverity) {
-            MonitoringSeverity.normal => StatusTone.success,
-            MonitoringSeverity.low => StatusTone.info,
-            MonitoringSeverity.elevated => StatusTone.warning,
-            MonitoringSeverity.critical => StatusTone.danger,
-          }
-        : StatusTone.neutral;
-    final airText = hasAir
-        ? '${_currentAmbient!.toStringAsFixed(1)}°C'
-        : '--';
-    final airCardStatus = _isLoading
-        ? null
-        : (hasAir ? (airLabel.isEmpty ? 'Live' : airLabel) : 'No reading');
+    final pigFg = c.toneFg(statusTone);
 
-    final airCard = SensorReadingCard(
-      label: 'Air Temperature',
-      value: airText,
-      icon: Icons.air,
-      accent: c.airTemp,
-      statusLabel: airCardStatus,
-      statusTone: airTone,
-      footer: 'Preferred $airRange',
+    // Reading cards only show readings. Freshness, guidance and the sprinkler
+    // action live in their own rows so nothing crowds the measured values.
+    final pigCard = SensorReadingCard(
+      horizontal: true,
+      label: 'Pig Surface Temperature',
+      value: currentLabel,
+      icon: Icons.thermostat_outlined,
+      accent: c.pigTemp,
+      statusLabel: cardStatus,
+      statusTone: statusTone,
+      footer: 'Preferred $preferredRange',
       loading: _isLoading,
-      muted: !hasAir,
+      muted: !hasReading,
     );
 
-    // Same live-reading design as the Dashboard: the reading and status pill
-    // on the left, with the date above the red Activate button on the right.
-    // Notice feedback stays directly below the button so it never covers the
-    // reading.
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        SensorReadingCard(
-          label: 'Pig Surface Temperature',
-          value: currentLabel,
-          icon: Icons.thermostat_outlined,
-          accent: c.pigTemp,
-          statusLabel: cardStatus,
-          statusTone: statusTone,
-          footer: 'Preferred $preferredRange',
-          loading: _isLoading,
-          muted: !hasReading,
-          trailing: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Text(
-                dateLabel,
-                textAlign: TextAlign.right,
-                style: TextStyle(
-                  color: c.textSecondary,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-              const SizedBox(height: 10),
-              SprinklerInlineControl(
-                controller: widget.sprinklerController,
-                desiredState: sprinklerNotifier,
-                loading: _isSprinklerLoading,
-                activatedAt: _sprinklerActivatedAt,
-                onPressed: _confirmSprinkler,
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        airCard,
+        pigCard,
         const SizedBox(height: 6),
         Padding(
           padding: const EdgeInsets.only(left: 4),
           child: LastUpdatedText(
-            timestamp: _lastUpdated ?? (hasReading ? DateTime.now() : null),
+            timestamp: _lastUpdated,
+            showDate: true,
+            emptyLabel: hasReading
+                ? 'Reading time unavailable'
+                : 'Waiting for reading',
             style: PrismText.caption.copyWith(color: c.textMuted),
           ),
         ),
-        const SizedBox(height: 2),
-        Padding(
-          padding: const EdgeInsets.only(left: 4),
-          child: Text(
-            guidance,
-            style: PrismText.caption.copyWith(color: c.textSecondary),
+        if (hasReading && severity != MonitoringSeverity.normal)
+          PrismGuidanceRow(
+            icon: Icons.info_outline_rounded,
+            color: pigFg,
+            text: pigHint,
           ),
-        ),
+        if (hasReading && severity == MonitoringSeverity.normal)
+          PrismGuidanceRow(
+            icon: Icons.check_circle_outline_rounded,
+            color: c.toneFg(StatusTone.success),
+            text:
+                'Pig surface temperature is within its preferred range ($preferredRange).',
+          ),
       ],
     );
   }
@@ -2233,8 +2162,7 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
               _holdAt(d.localPosition.dx, c.maxWidth, 24),
           onHorizontalDragUpdate: (d) =>
               _holdAt(d.localPosition.dx, c.maxWidth, 24),
-          onLongPressStart: (d) =>
-              _holdAt(d.localPosition.dx, c.maxWidth, 24),
+          onLongPressStart: (d) => _holdAt(d.localPosition.dx, c.maxWidth, 24),
           onLongPressMoveUpdate: (d) =>
               _holdAt(d.localPosition.dx, c.maxWidth, 24),
           onLongPressEnd: (_) => _endHold(),
@@ -2332,8 +2260,7 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
         chartBody = LayoutBuilder(
           builder: (context, c) => GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTapUp: (d) =>
-                _holdAt(d.localPosition.dx, c.maxWidth, spanHours),
+            onTapUp: (d) => _holdAt(d.localPosition.dx, c.maxWidth, spanHours),
             onDoubleTap: _endHold,
             onHorizontalDragStart: (d) =>
                 _holdAt(d.localPosition.dx, c.maxWidth, spanHours),
@@ -2465,9 +2392,7 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
                 decoration: BoxDecoration(
                   color: c.pigTemp.withValues(alpha: 0.35),
                   borderRadius: BorderRadius.circular(3),
-                  border: Border.all(
-                    color: c.pigTemp.withValues(alpha: 0.7),
-                  ),
+                  border: Border.all(color: c.pigTemp.withValues(alpha: 0.7)),
                 ),
               ),
               const SizedBox(width: 6),

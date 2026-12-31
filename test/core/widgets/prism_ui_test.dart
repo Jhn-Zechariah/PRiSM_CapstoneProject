@@ -126,4 +126,127 @@ void main() {
       );
     }
   });
+
+  testWidgets('horizontal pig temperature card fits narrow phones', (
+    tester,
+  ) async {
+    for (final width in const [320.0, 360.0]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: width,
+                child: const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 16),
+                  child: SensorReadingCard(
+                    key: ValueKey('horizontal-pig-card'),
+                    horizontal: true,
+                    label: 'Pig Surface Temperature',
+                    value: '36.4°C',
+                    icon: Icons.thermostat_outlined,
+                    accent: Colors.deepOrange,
+                    statusLabel: 'Normal',
+                    statusTone: StatusTone.success,
+                    footer: 'Preferred 32–37 °C',
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Pig Surface Temperature'), findsOneWidget);
+      expect(find.text('36.4°C'), findsOneWidget);
+    }
+  });
+
+  testWidgets('two live reading cards align side by side on narrow phones', (
+    tester,
+  ) async {
+    for (final width in const [320.0, 360.0]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: width,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const Expanded(
+                          child: SensorReadingCard(
+                            key: ValueKey('humidity-card'),
+                            label: 'Air Humidity',
+                            value: '64.2%',
+                            icon: Icons.water_drop_outlined,
+                            accent: Colors.blue,
+                            statusLabel: 'Normal',
+                            statusTone: StatusTone.success,
+                            footer: 'Preferred 60–70%',
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        const Expanded(
+                          child: SensorReadingCard(
+                            key: ValueKey('air-card'),
+                            label: 'Air Temperature',
+                            value: '28.1°C',
+                            icon: Icons.air,
+                            accent: Colors.orange,
+                            statusLabel: 'Normal',
+                            statusTone: StatusTone.success,
+                            footer: 'Preferred 15–30 °C',
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(tester.takeException(), isNull);
+      final humiditySize = tester.getSize(
+        find.byKey(const ValueKey('humidity-card')),
+      );
+      final airSize = tester.getSize(find.byKey(const ValueKey('air-card')));
+      expect(humiditySize.width, airSize.width);
+      expect(humiditySize.height, airSize.height);
+    }
+  });
+
+  testWidgets('LastUpdatedText shows optional date and custom empty label', (
+    tester,
+  ) async {
+    final now = DateTime.now();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: LastUpdatedText(timestamp: now, showDate: true)),
+      ),
+    );
+
+    expect(find.textContaining('Updated just now'), findsOneWidget);
+    expect(find.textContaining(' · '), findsOneWidget);
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: LastUpdatedText(emptyLabel: 'Reading time unavailable'),
+        ),
+      ),
+    );
+
+    expect(find.text('Reading time unavailable'), findsOneWidget);
+  });
 }

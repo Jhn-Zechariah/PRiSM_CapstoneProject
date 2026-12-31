@@ -1945,11 +1945,18 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
                       ],
                       const PrismSectionHeader(
                         title: 'Current readings',
-                        subtitle:
-                            'Live air humidity, air temperature and sprinkler status',
+                        subtitle: 'Live air humidity and air temperature',
                       ),
                       const SizedBox(height: 12),
                       _buildStatusCard(isDark),
+                      const SizedBox(height: 12),
+                      SprinklerControlCard(
+                        controller: widget.sprinklerController,
+                        desiredState: sprinklerNotifier,
+                        loading: _isSprinklerLoading,
+                        activatedAt: _sprinklerActivatedAt,
+                        onPressed: _confirmSprinkler,
+                      ),
                       const SizedBox(height: 20),
                       const PrismSectionHeader(
                         title: 'History',
@@ -1966,10 +1973,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
                       ],
                       const SizedBox(height: 16),
                       PrismSegmentedTabs(
-                        tabs: const [
-                          'Air Humidity',
-                          'Air Temperature',
-                        ],
+                        tabs: const ['Air Humidity', 'Air Temperature'],
                         icons: const [
                           Icons.water_drop_outlined,
                           Icons.thermostat_outlined,
@@ -2135,13 +2139,10 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
               'Normal — within the preferred range ($airRange).',
           }
         : '';
-    final now = DateTime.now();
-    final dateLabel = DateFormat('MMM d, yyyy').format(now);
-
-    // Same live-reading design as the Dashboard: the reading and status pill
-    // on the left, with the date above the red Activate button on the right.
-    // Air temperature sits beside air humidity on wide screens and stacks
-    // below it on phones, always keeping both readings the same height.
+    // Reading cards only show readings. Freshness, guidance and the sprinkler
+    // action live in their own rows so nothing crowds the measured values.
+    // Air humidity and air temperature always sit beside each other, sharing
+    // the same width and height.
     final humidityCard = SensorReadingCard(
       label: 'Air Humidity',
       value: humText,
@@ -2152,29 +2153,6 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
       footer: 'Preferred $humRange',
       loading: _isLoading,
       muted: !hasHum,
-      trailing: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          Text(
-            dateLabel,
-            textAlign: TextAlign.right,
-            style: TextStyle(
-              color: c.textSecondary,
-              fontSize: 13,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-          const SizedBox(height: 10),
-          SprinklerInlineControl(
-            controller: widget.sprinklerController,
-            desiredState: sprinklerNotifier,
-            loading: _isSprinklerLoading,
-            activatedAt: _sprinklerActivatedAt,
-            onPressed: _confirmSprinkler,
-          ),
-        ],
-      ),
     );
     final airCard = SensorReadingCard(
       label: 'Air Temperature',
@@ -2188,56 +2166,48 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
       muted: !hasAir,
     );
 
+    final anyReading = hasHum || hasAir;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        LayoutBuilder(
-          builder: (context, constraints) {
-            // Side by side only when both readings and the sprinkler control
-            // still have comfortable room; phones stack them instead.
-            if (constraints.maxWidth < 600) {
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [humidityCard, const SizedBox(height: 12), airCard],
-              );
-            }
-            return IntrinsicHeight(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(flex: 11, child: humidityCard),
-                  const SizedBox(width: 12),
-                  Expanded(flex: 9, child: airCard),
-                ],
-              ),
-            );
-          },
+        IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(child: humidityCard),
+              const SizedBox(width: 12),
+              Expanded(child: airCard),
+            ],
+          ),
         ),
         const SizedBox(height: 6),
         Padding(
           padding: const EdgeInsets.only(left: 4),
           child: LastUpdatedText(
-            timestamp:
-                _lastUpdated ?? ((hasHum || hasAir) ? DateTime.now() : null),
+            timestamp: _lastUpdated,
+            showDate: true,
+            emptyLabel: anyReading
+                ? 'Reading time unavailable'
+                : 'Waiting for reading',
             style: PrismText.caption.copyWith(color: c.textMuted),
           ),
         ),
         if (hasHum && humSeverity != MonitoringSeverity.normal)
-          _buildGuidanceRow(
+          PrismGuidanceRow(
             icon: Icons.info_outline_rounded,
             color: humFg,
             text: humHint,
           ),
         if (hasAir && airSeverity != MonitoringSeverity.normal)
-          _buildGuidanceRow(
+          PrismGuidanceRow(
             icon: Icons.info_outline_rounded,
             color: airFg,
             text: airHint,
           ),
-        if ((hasHum || hasAir) &&
+        if (anyReading &&
             (!hasHum || humSeverity == MonitoringSeverity.normal) &&
             (!hasAir || airSeverity == MonitoringSeverity.normal))
-          _buildGuidanceRow(
+          PrismGuidanceRow(
             icon: Icons.check_circle_outline_rounded,
             color: c.toneFg(StatusTone.success),
             text: hasHum && hasAir
@@ -2247,36 +2217,6 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
                 : 'Air temperature is within its preferred range ($airRange).',
           ),
       ],
-    );
-  }
-
-  Widget _buildGuidanceRow({
-    required IconData icon,
-    required Color color,
-    required String text,
-  }) {
-    final c = context.prism;
-    return Padding(
-      padding: const EdgeInsets.only(left: 4, top: 6),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 1),
-            child: Icon(icon, size: 14, color: color),
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              text,
-              style: PrismText.caption.copyWith(
-                color: c.textSecondary,
-                height: 1.35,
-              ),
-            ),
-          ),
-        ],
-      ),
     );
   }
 
@@ -2823,9 +2763,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  ambient
-                      ? 'Air Temperature (°C)'
-                      : 'Air Humidity (%)',
+                  ambient ? 'Air Temperature (°C)' : 'Air Humidity (%)',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: PrismText.cardTitle.copyWith(color: c.textPrimary),

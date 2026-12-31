@@ -91,6 +91,39 @@ void main() {
       // Dispose the card so its one-second ticker is cancelled.
       await tester.pumpWidget(const SizedBox.shrink());
     });
+
+    testWidgets('fits narrow phone and wide card layouts without overflow', (
+      tester,
+    ) async {
+      final desired = ValueNotifier<bool>(false);
+      addTearDown(desired.dispose);
+
+      for (final width in const [288.0, 640.0]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.lightTheme,
+            home: Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: width,
+                  child: SprinklerControlCard(
+                    controller: null,
+                    desiredState: desired,
+                    onPressed: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('Sprinkler'), findsOneWidget);
+        expect(find.text('Activate Sprinkler'), findsOneWidget);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    });
   });
 
   group('SprinklerInlineControl', () {
@@ -129,7 +162,7 @@ void main() {
 
       desired.value = true;
       await tester.pump();
-      expect(find.text('Active'), findsOneWidget);
+      expect(find.text('Stop'), findsOneWidget);
 
       await tester.pumpWidget(build(loading: true));
       expect(find.text('Sending...'), findsOneWidget);

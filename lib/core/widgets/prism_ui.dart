@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:intl/intl.dart' show DateFormat;
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_app/core/theme/app_theme.dart';
 
@@ -623,7 +624,19 @@ class LastUpdatedText extends StatefulWidget {
   final DateTime? timestamp;
   final TextStyle? style;
 
-  const LastUpdatedText({super.key, this.timestamp, this.style});
+  /// Shows the timestamp date/time after the relative freshness label.
+  final bool showDate;
+
+  /// Text shown when no timestamp is available.
+  final String emptyLabel;
+
+  const LastUpdatedText({
+    super.key,
+    this.timestamp,
+    this.style,
+    this.showDate = false,
+    this.emptyLabel = 'Waiting for reading',
+  });
 
   @override
   State<LastUpdatedText> createState() => _LastUpdatedTextState();
@@ -660,9 +673,62 @@ class _LastUpdatedTextState extends State<LastUpdatedText> {
 
   @override
   Widget build(BuildContext context) {
-    return Text(
-      formatLabel(widget.timestamp, DateTime.now()),
-      style: widget.style ?? const TextStyle(fontSize: 12),
+    final timestamp = widget.timestamp;
+    if (timestamp == null) {
+      return Text(
+        widget.emptyLabel,
+        style: widget.style ?? const TextStyle(fontSize: 12),
+      );
+    }
+    final relative = formatLabel(timestamp, DateTime.now());
+    final showClock =
+        relative == 'Updated just now' || relative.endsWith(' ago');
+    final date = DateFormat('MMM d, yyyy').format(timestamp);
+    final time = DateFormat('h:mm a').format(timestamp);
+    final label = widget.showDate
+        ? (showClock ? '$relative · $date, $time' : '$relative · $date')
+        : relative;
+    return Text(label, style: widget.style ?? const TextStyle(fontSize: 12));
+  }
+}
+
+/// Consistent icon + caption guidance row used under live monitoring cards.
+class PrismGuidanceRow extends StatelessWidget {
+  final IconData icon;
+  final Color color;
+  final String text;
+
+  const PrismGuidanceRow({
+    super.key,
+    required this.icon,
+    required this.color,
+    required this.text,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.prism;
+    return Padding(
+      padding: const EdgeInsets.only(left: 4, top: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(icon, size: 14, color: color),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              text,
+              style: PrismText.caption.copyWith(
+                color: c.textSecondary,
+                height: 1.35,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
