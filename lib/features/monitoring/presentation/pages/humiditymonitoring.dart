@@ -236,7 +236,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
   static double? _statMin;
   static double _statSum = 0;
   static int _statCount = 0;
-  // Exact running stats for Today's air temperature (DHT22 ambientTemp).
+  // Exact running stats for Today's air temperature (ambientTemp).
   static double? _aStatMax;
   static double? _aStatMin;
   static double _aStatSum = 0;
@@ -1967,8 +1967,8 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
                       const SizedBox(height: 16),
                       PrismSegmentedTabs(
                         tabs: const [
-                          'Air Humidity – DHT22',
-                          'Air Temperature – DHT22',
+                          'Air Humidity',
+                          'Air Temperature',
                         ],
                         icons: const [
                           Icons.water_drop_outlined,
@@ -2143,7 +2143,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     // Air temperature sits beside air humidity on wide screens and stacks
     // below it on phones, always keeping both readings the same height.
     final humidityCard = SensorReadingCard(
-      label: 'Air Humidity – DHT22',
+      label: 'Air Humidity',
       value: humText,
       icon: Icons.water_drop_outlined,
       accent: c.humidity,
@@ -2177,7 +2177,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
       ),
     );
     final airCard = SensorReadingCard(
-      label: 'Air Temperature – DHT22',
+      label: 'Air Temperature',
       value: airText,
       icon: Icons.air,
       accent: c.airTemp,
@@ -2824,8 +2824,8 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
               Expanded(
                 child: Text(
                   ambient
-                      ? 'Air Temperature – DHT22 (°C)'
-                      : 'Air Humidity – DHT22 (%)',
+                      ? 'Air Temperature (°C)'
+                      : 'Air Humidity (%)',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: PrismText.cardTitle.copyWith(color: c.textPrimary),
@@ -3082,7 +3082,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Air Humidity – DHT22',
+                      'Air Humidity',
                       style: PrismText.cardTitle.copyWith(color: c.textPrimary),
                     ),
                     const SizedBox(height: 2),
@@ -3133,7 +3133,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
           ),
           const SizedBox(height: 10),
           _buildReviewFooter(
-            'Air Humidity – DHT22',
+            'Air Humidity',
             _selectedTimeRange == 2 ? _statCount : _rangeStatCount,
             isDark,
           ),
@@ -3155,7 +3155,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     );
   }
 
-  // Air temperature (DHT22) for the selected range, laid out like the
+  // Air temperature for the selected range, laid out like the
   // Humidity Review.
   Widget _buildTemperatureReview(bool isDark) {
     double? avgLabel;
@@ -3207,7 +3207,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Air Temperature – DHT22',
+                      'Air Temperature',
                       style: PrismText.cardTitle.copyWith(color: c.textPrimary),
                     ),
                     const SizedBox(height: 2),
@@ -3258,7 +3258,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
           ),
           const SizedBox(height: 10),
           _buildReviewFooter(
-            'Air Temperature – DHT22',
+            'Air Temperature',
             _selectedTimeRange == 2 ? _aStatCount : _rangeAStatCount,
             isDark,
           ),

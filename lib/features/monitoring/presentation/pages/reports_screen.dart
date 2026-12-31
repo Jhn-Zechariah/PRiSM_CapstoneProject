@@ -966,20 +966,35 @@ class _ReportContent extends StatelessWidget {
   }
 }
 
-class _BreakdownCard extends StatelessWidget {
+class _BreakdownCard extends StatefulWidget {
   const _BreakdownCard({required this.report, required this.temperatureOnly});
 
   final MonitoringReport report;
   final bool temperatureOnly;
 
   @override
+  State<_BreakdownCard> createState() => _BreakdownCardState();
+}
+
+class _BreakdownCardState extends State<_BreakdownCard> {
+  bool _expanded = false;
+
+  @override
   Widget build(BuildContext context) {
     final c = context.prism;
+    final report = widget.report;
+    final temperatureOnly = widget.temperatureOnly;
     final daily = report.bucketSize.inHours >= 24;
     final stacked = MediaQuery.sizeOf(context).width < 520;
     final buckets = temperatureOnly
         ? report.buckets.where((bucket) => bucket.pigTemp.hasData).toList()
         : report.buckets;
+    final title = daily ? 'Daily breakdown' : 'Hourly breakdown';
+    final unit = daily ? 'day' : 'hour';
+    final countLabel = buckets.length == 1
+        ? '1 recorded $unit'
+        : '${buckets.length} recorded ${unit}s';
+
     return PrismCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1005,7 +1020,7 @@ class _BreakdownCard extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      daily ? 'Daily breakdown' : 'Hourly breakdown',
+                      title,
                       style: PrismText.cardTitle.copyWith(
                         fontSize: 16,
                         color: c.textPrimary,
@@ -1027,28 +1042,124 @@ class _BreakdownCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 14),
-          if (stacked)
-            for (var i = 0; i < buckets.length; i++) ...[
-              if (i > 0) const SizedBox(height: 8),
-              _BreakdownTile(
-                bucket: buckets[i],
-                bucketSize: report.bucketSize,
-                temperatureOnly: temperatureOnly,
+          _buildToggle(
+            context,
+            title: title,
+            countLabel: countLabel,
+            hasBuckets: buckets.isNotEmpty,
+          ),
+          if (_expanded && buckets.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            if (stacked)
+              for (var i = 0; i < buckets.length; i++) ...[
+                if (i > 0) const SizedBox(height: 8),
+                _BreakdownTile(
+                  bucket: buckets[i],
+                  bucketSize: report.bucketSize,
+                  temperatureOnly: temperatureOnly,
+                ),
+              ]
+            else
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                decoration: BoxDecoration(
+                  color: c.surfaceAlt,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: c.border),
+                ),
+                child: Column(
+                  children: [
+                    const SizedBox(height: 6),
+                    _BreakdownHeader(temperatureOnly: temperatureOnly),
+                    const SizedBox(height: 4),
+                    for (var i = 0; i < buckets.length; i++) ...[
+                      if (i > 0) Divider(height: 1, color: c.border),
+                      _BreakdownRow(
+                        bucket: buckets[i],
+                        bucketSize: report.bucketSize,
+                        temperatureOnly: temperatureOnly,
+                      ),
+                    ],
+                  ],
+                ),
               ),
-            ]
-          else ...[
-            _BreakdownHeader(temperatureOnly: temperatureOnly),
-            const SizedBox(height: 4),
-            for (var i = 0; i < buckets.length; i++) ...[
-              if (i > 0) Divider(height: 1, color: c.border),
-              _BreakdownRow(
-                bucket: buckets[i],
-                bucketSize: report.bucketSize,
-                temperatureOnly: temperatureOnly,
-              ),
-            ],
           ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildToggle(
+    BuildContext context, {
+    required String title,
+    required String countLabel,
+    required bool hasBuckets,
+  }) {
+    final c = context.prism;
+    final action = _expanded ? 'Hide $title' : 'Show $title';
+    final semanticsLabel = hasBuckets
+        ? '$action. $countLabel.'
+        : 'No recorded periods to show.';
+    return Semantics(
+      button: true,
+      expanded: _expanded,
+      enabled: hasBuckets,
+      label: semanticsLabel,
+      excludeSemantics: true,
+      child: Material(
+        color: hasBuckets ? c.surfaceAlt : c.surface,
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: hasBuckets
+              ? () => setState(() => _expanded = !_expanded)
+              : null,
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: c.border),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  _expanded
+                      ? Icons.keyboard_arrow_up_rounded
+                      : Icons.keyboard_arrow_down_rounded,
+                  size: 20,
+                  color: hasBuckets ? c.info : c.textMuted,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        action,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: hasBuckets ? c.info : c.textMuted,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        countLabel,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

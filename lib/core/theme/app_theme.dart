@@ -243,7 +243,9 @@ class AppTheme {
         iconTheme: WidgetStateProperty.resolveWith(
           (states) => IconThemeData(
             size: 24,
-            color: states.contains(WidgetState.selected) ? c.info : c.textMuted,
+            color: states.contains(WidgetState.selected)
+                ? c.primary
+                : c.textMuted,
           ),
         ),
         labelTextStyle: WidgetStateProperty.resolveWith(
@@ -253,7 +255,7 @@ class AppTheme {
                 ? FontWeight.w700
                 : FontWeight.w500,
             color: states.contains(WidgetState.selected)
-                ? c.info
+                ? c.primary
                 : c.textSecondary,
           ),
         ),

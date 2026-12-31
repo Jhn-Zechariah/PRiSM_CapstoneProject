@@ -215,6 +215,16 @@ void main() {
       service: _FakeReportService((_) async => report),
       dark: true,
     );
+    expect(find.text('Show Hourly breakdown'), findsOneWidget);
+    expect(find.text('4 recorded hours'), findsOneWidget);
+    expect(find.text('Period'), findsNothing);
+    expect(find.text('34.5'), findsNothing);
+
+    await tester.ensureVisible(find.text('Show Hourly breakdown'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Show Hourly breakdown'));
+    await tester.pumpAndSettle();
+    expect(find.text('Hide Hourly breakdown'), findsOneWidget);
     expect(find.text('Period'), findsNothing);
     expect(find.text('Pig surface temperature (\u00B0C)'), findsNWidgets(4));
     expect(find.text('Air humidity (%)'), findsNWidgets(4));
@@ -227,6 +237,10 @@ void main() {
       size: const Size(640, 1000),
       service: _FakeReportService((_) async => report),
     );
+    await tester.ensureVisible(find.text('Show Hourly breakdown'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Show Hourly breakdown'));
+    await tester.pumpAndSettle();
     expect(find.text('Period'), findsOneWidget);
     expect(find.text('Pig surface temperature (\u00B0C)'), findsOneWidget);
     expect(find.text('Air humidity (%)'), findsOneWidget);

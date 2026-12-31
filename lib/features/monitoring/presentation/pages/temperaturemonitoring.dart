@@ -1375,7 +1375,7 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
     final tempValid = data['pigBodyTempValid'] as bool? ?? true;
 
     if (!tempValid) {
-      debugPrint('[Temperature] Invalid AMG8833 live reading.');
+      debugPrint('[Temperature] Invalid thermal sensor live reading.');
 
       if (_currentTemp != null || _currentAmbient != ambient) {
         setState(() {
@@ -1980,7 +1980,7 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
         : (hasAir ? (airLabel.isEmpty ? 'Live' : airLabel) : 'No reading');
 
     final airCard = SensorReadingCard(
-      label: 'Air Temperature – DHT22',
+      label: 'Air Temperature',
       value: airText,
       icon: Icons.air,
       accent: c.airTemp,
@@ -1999,7 +1999,7 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         SensorReadingCard(
-          label: 'Pig Surface Temperature – AMG8833',
+          label: 'Pig Surface Temperature',
           value: currentLabel,
           icon: Icons.thermostat_outlined,
           accent: c.pigTemp,
@@ -2448,7 +2448,7 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'Pig Surface Temperature – AMG8833 (°C)',
+                  'Pig Surface Temperature (°C)',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: PrismText.cardTitle.copyWith(color: c.textPrimary),
@@ -2667,7 +2667,7 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Pig Surface Temperature – AMG8833',
+                      'Pig Surface Temperature',
                       style: PrismText.cardTitle.copyWith(color: c.textPrimary),
                     ),
                     const SizedBox(height: 2),
@@ -2706,7 +2706,7 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
           ),
           const SizedBox(height: 10),
           _buildReviewFooter(
-            'Pig Surface Temperature – AMG8833',
+            'Pig Surface Temperature',
             _selectedTimeRange == 2 ? _statCount : _rangeStatCount,
             isDark,
           ),

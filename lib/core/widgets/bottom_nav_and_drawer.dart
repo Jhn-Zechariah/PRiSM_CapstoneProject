@@ -7,6 +7,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:prism_app/core/services/account_cache_policy.dart';
 import 'package:prism_app/core/theme/app_theme.dart';
 import 'package:prism_app/core/widgets/confirmation_box.dart';
+import 'package:prism_app/core/widgets/prism_bottom_nav.dart';
 import 'package:prism_app/features/sprinkler/data/sprinkler_repository.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_controller.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_logs_page.dart';
@@ -61,30 +62,32 @@ class _AppNavState extends State<AppNav> {
 
   bool get _canAccessSprinklerHistory => _sprinklerController?.isActive == true;
 
-  static const List<NavigationDestination> _destinations = [
-    NavigationDestination(
-      icon: Icon(Icons.savings_outlined),
-      selectedIcon: Icon(Icons.savings),
+  // Outlined icons show inactive tabs; filled icons show the selected tab
+  // inside the compact light-blue pill.
+  static const List<PrismNavItem> _destinations = [
+    PrismNavItem(
+      icon: Icons.savings_outlined,
+      selectedIcon: Icons.savings,
       label: 'Pigs',
     ),
-    NavigationDestination(
-      icon: Icon(Icons.sensors_outlined),
-      selectedIcon: Icon(Icons.sensors),
+    PrismNavItem(
+      icon: Icons.sensors_outlined,
+      selectedIcon: Icons.sensors,
       label: 'Monitoring',
     ),
-    NavigationDestination(
-      icon: Icon(Icons.home_outlined),
-      selectedIcon: Icon(Icons.home),
+    PrismNavItem(
+      icon: Icons.home_outlined,
+      selectedIcon: Icons.home,
       label: 'Home',
     ),
-    NavigationDestination(
-      icon: Icon(Icons.restaurant_outlined),
-      selectedIcon: Icon(Icons.restaurant),
+    PrismNavItem(
+      icon: Icons.restaurant_outlined,
+      selectedIcon: Icons.restaurant,
       label: 'Feeding',
     ),
-    NavigationDestination(
-      icon: Icon(Icons.monitor_heart_outlined),
-      selectedIcon: Icon(Icons.monitor_heart),
+    PrismNavItem(
+      icon: Icons.monitor_heart_outlined,
+      selectedIcon: Icons.monitor_heart,
       label: 'Healthcare',
     ),
   ];
@@ -436,17 +439,10 @@ class _AppNavState extends State<AppNav> {
   }
 
   Widget _buildBottomNav() {
-    final c = context.prism;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: c.surface,
-        border: Border(top: BorderSide(color: c.border)),
-      ),
-      child: NavigationBar(
-        selectedIndex: selectedIndex,
-        destinations: _destinations,
-        onDestinationSelected: _selectTab,
-      ),
+    return PrismBottomNav(
+      selectedIndex: selectedIndex,
+      items: _destinations,
+      onSelected: _selectTab,
     );
   }
 }

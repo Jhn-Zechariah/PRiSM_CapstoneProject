@@ -995,7 +995,7 @@ class ThermalMapPainter extends CustomPainter {
   // ------------------------------------------------------------
   // Bilinear interpolation
   //
-  // Converts the original 8×8 AMG8833 data into a much denser
+  // Converts the original 8×8 thermal sensor data into a much denser
   // thermal visualization.
   // ------------------------------------------------------------
   double _interpolate(double x, double y) {
@@ -1031,7 +1031,7 @@ class ThermalMapPainter extends CustomPainter {
     // Number of visual cells.
     //
     // IMPORTANT:
-    // AMG8833 still physically has only 8×8 measurements.
+    // The thermal sensor still physically has only 8×8 measurements.
     //
     // 64×64 is ONLY the rendered/interpolated visualization.
     // ----------------------------------------------------------
@@ -1100,7 +1100,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   double _humidityLive = 0;
   double _airTempLive = 0;
 
-  // AMG8833 thermal heatmap — 64 pixels (8x8)
+  // Thermal heatmap — 64 pixels (8x8)
   List<double> _thermalPixels = List.filled(64, 0.0);
 
   String _lastActivated = "--";
@@ -1349,7 +1349,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       if (newWaterPct != null) _waterPct = newWaterPct;
       _waterStatus = data['waterStatus'] as String? ?? _waterStatus;
 
-      // AMG8833 thermal pixels come from the ESP32 /sensor endpoint (LAN) or
+      // Thermal pixels come from the ESP32 /sensor endpoint (LAN) or
       // from live_sensor/latest in Realtime Database (fallback). Only the newest frame
       // is kept; no thermal history is stored.
       final rawThermalPixels = data['thermalPixels'];
@@ -2039,8 +2039,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
         widget.onOpenHumidityMonitoring ?? widget.onOpenMonitoring;
     // Width weights follow the label capacity so the longer air-temperature
     // label gets a little more room while both cards stay the same height.
-    final humFlex = 'Air Humidity – DHT22'.length;
-    final airFlex = 'Air Temperature – DHT22'.length;
+    final humFlex = 'Air Humidity'.length;
+    final airFlex = 'Air Temperature'.length;
 
     // All three live readings share the same card design. The primary pig
     // card keeps the established button position: date above the sprinkler
@@ -2049,7 +2049,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         SensorReadingCard(
-          label: 'Pig Surface Temperature – AMG8833',
+          label: 'Pig Surface Temperature',
           value: '$tempText°C',
           icon: Icons.thermostat_outlined,
           accent: c.pigTemp,
@@ -2090,7 +2090,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               Expanded(
                 flex: humFlex,
                 child: SensorReadingCard(
-                  label: 'Air Humidity – DHT22',
+                  label: 'Air Humidity',
                   value: humReady
                       ? '${displayHumidity.toStringAsFixed(1)}%'
                       : '--',
@@ -2113,7 +2113,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               Expanded(
                 flex: airFlex,
                 child: SensorReadingCard(
-                  label: 'Air Temperature – DHT22',
+                  label: 'Air Temperature',
                   value: airReady
                       ? '${_airTempLive.toStringAsFixed(1)}°C'
                       : '--',
@@ -2202,7 +2202,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      "AMG8833 surface temperature view",
+                      "Pig surface temperature view",
                       style: PrismText.bodySmall.copyWith(
                         color: c.textSecondary,
                       ),
@@ -2416,15 +2416,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ),
           const SizedBox(height: 12),
           _quickStat(
-            "Pig Surface Temperature – AMG8833",
+            "Pig Surface Temperature",
             maxPig == null ? null : '${maxPig.toStringAsFixed(1)}°C',
           ),
           _quickStat(
-            "Air Temperature – DHT22",
+            "Air Temperature",
             maxAir == null ? null : '${maxAir.toStringAsFixed(1)}°C',
           ),
           _quickStat(
-            "Air Humidity – DHT22",
+            "Air Humidity",
             maxHum == null ? null : '${maxHum.toStringAsFixed(1)}%',
           ),
         ],
@@ -2783,7 +2783,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     const SizedBox(width: 4),
                     Expanded(
                       child: Text(
-                        "Pig Surface Temperature – AMG8833:  "
+                        "Pig Surface Temperature:  "
                         "${_mlForecast15!.toStringAsFixed(1)}°C in 15 min  ·  "
                         "${_mlForecast30!.toStringAsFixed(1)}°C in 30 min",
                         style: TextStyle(
