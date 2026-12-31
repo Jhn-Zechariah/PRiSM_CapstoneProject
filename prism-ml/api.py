@@ -97,6 +97,7 @@ class PredictResponse(BaseModel):
     current: CurrentReading | None = None
     model_version: str | None = None
     synthetic_only_model: bool | None = None
+    model_data_source: str | None = None
     cached: bool = False
     disclaimer: str
 
@@ -136,6 +137,11 @@ class FirestoreSource:
         from common import get_live_sensor
 
         return get_live_sensor()
+
+    def save_forecast(self, doc_id: str, data: dict) -> None:
+        """Persist a successful prediction so it can be compared with actuals."""
+        collection = self.fs.get("forecast_history_collection", "forecast_history")
+        self.client.collection(collection).document(doc_id).set(data)
 
 
 def _utc(ts) -> datetime:
@@ -209,7 +215,11 @@ def compute_prediction(rows: list[dict], logs: list[dict], live_on: bool, bundle
     api = cfg["api"]
     base = {"generated_at": now, "disclaimer": cfg["risk"]["disclaimer"]}
     if bundle is not None:
-        base.update(model_version=bundle.get("version"), synthetic_only_model=bundle.get("synthetic_only"))
+        base.update(
+            model_version=bundle.get("version"),
+            synthetic_only_model=bundle.get("synthetic_only"),
+            model_data_source=bundle.get("data_source"),
+        )
     if bundle is None:
         return {**base, "status": "model_unavailable", "message": "No trained model is loaded on the server."}
     if not rows:
@@ -263,6 +273,34 @@ def compute_prediction(rows: list[dict], logs: list[dict], live_on: bool, bundle
 
 
 # ----------------------------------------------------------------------------- app
+def forecast_history_document(body: dict) -> tuple[str, dict]:
+    """Deterministic document id and payload for a successful forecast."""
+    generated = body["generated_at"]
+    latest = body.get("latest_reading_at") or generated
+    doc_id = f"{int(generated.timestamp() * 1000)}_{int(latest.timestamp() * 1000)}"
+    return doc_id, {
+        "generated_at": generated,
+        "latest_reading_at": latest,
+        "predicted_pig_temp_15min_c": body.get("predicted_pig_temp_15min_c"),
+        "predicted_pig_temp_30min_c": body.get("predicted_pig_temp_30min_c"),
+        "risk_level": body.get("risk_level"),
+        "model_version": body.get("model_version"),
+        "synthetic_only_model": body.get("synthetic_only_model"),
+        "model_data_source": body.get("model_data_source"),
+    }
+
+
+def persist_forecast(source: FirestoreSource | None, body: dict) -> None:
+    """Best-effort storage of a successful prediction; never fails /predict."""
+    if source is None or body.get("status") != "ok":
+        return
+    try:
+        doc_id, data = forecast_history_document(body)
+        source.save_forecast(doc_id, data)
+    except Exception as e:
+        print(f"[api] forecast history write failed: {type(e).__name__}")
+
+
 def create_app(source: FirestoreSource | None = None, bundle: dict | None = None,
                clock: Callable[[], datetime] | None = None, cfg: dict | None = None,
                load_model: bool = True) -> FastAPI:
@@ -320,6 +358,7 @@ def create_app(source: FirestoreSource | None = None, bundle: dict | None = None
                 return JSONResponse(PredictResponse(**body).model_dump(mode="json"), status_code=503)
             body = PredictResponse(**compute_prediction(w.rows, w.logs, w.live_on, state["bundle"],
                                                         cfg, clock())).model_dump()
+            persist_forecast(state["source"], body)
             state["cache"] = (time.monotonic(), body)
             return body
 

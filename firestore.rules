@@ -208,6 +208,13 @@ service cloud.firestore {
       allow read, write: if isFarmUser();
     }
 
+    // Successful forecast API responses, written by the backend and compared
+    // with recorded readings by the farm app. Clients only read.
+    match /forecast_history/{id} {
+      allow read: if isFarmUser();
+      allow write: if false;
+    }
+
     // ---------------- derived results (never raw data)
     match /assessment_results/{id} {
       allow read: if ownsExisting();

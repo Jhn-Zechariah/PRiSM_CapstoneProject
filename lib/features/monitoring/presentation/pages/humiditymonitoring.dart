@@ -2,9 +2,12 @@ import 'package:prism_app/core/services/account_cache_policy.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
+import 'package:intl/intl.dart' show DateFormat;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:prism_app/core/theme/app_theme.dart';
+import 'package:prism_app/core/widgets/prism_ui.dart';
 import 'package:prism_app/core/widgets/app_top_bar.dart';
 import 'package:prism_app/core/widgets/snackbar.dart';
 import '../../../../core/widgets/build_tab_bar.dart';
@@ -13,47 +16,25 @@ import 'package:prism_app/features/monitoring/data/today_readings_store.dart';
 import 'package:prism_app/features/monitoring/data/sensor_database.dart';
 import 'package:prism_app/features/monitoring/data/monitoring_history_store.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_confirmation.dart';
+import 'package:prism_app/features/sprinkler/presentation/sprinkler_control_card.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_controller.dart';
-// Change this to the real path of your Analytics page
-import 'package:prism_app/features/monitoring/presentation/pages/analytics_screen.dart';
+import 'package:prism_app/features/monitoring/domain/monitoring_thresholds.dart';
 
+// Display order shared with the Temperature screen and Analytics. The internal
+// range index stays legacy (0 = 30 days, 1 = 7 days, 2 = Today, 3 = Custom);
+// [_kHumidityRangeOrder] maps the visible tab position to that index.
 const List<String> kHumidityTimeRanges = [
-  'This Month',
-  'This Week',
   'Today',
+  '7 days',
+  '30 days',
   'Custom',
 ];
+const List<int> _kHumidityRangeOrder = [2, 1, 0, 3];
 const int _kHumHourlyMinSpanHours =
     6; // ranges this long or longer use sensor_readings_hourly
 
 // The air temperature line uses a right-hand axis of 0 to this many °C.
 const double _kHumAmbientAxisMax = 50;
-const double _kAirLowNormal = 15;
-const double _kAirHighNormal = 30;
-const double _kHumLowNormal = 60;
-const double _kHumHighNormal = 70;
-
-String _readingStatus(double? reading, double low, double high) {
-  if (reading == null) return "";
-  // Classify the reading to the same precision shown on screen.
-  final rounded = (reading * 10).round() / 10;
-  if (rounded < low) return "LOW";
-  if (rounded > high) return "HIGH";
-  return "NORMAL";
-}
-
-Color _statusColorFor(String s) {
-  switch (s) {
-    case 'LOW':
-      return Colors.blue;
-    case 'NORMAL':
-      return Colors.green;
-    case 'HIGH':
-      return Colors.red;
-    default:
-      return Colors.grey;
-  }
-}
 
 // Graph line colors: humidity is teal, air temperature is orange.
 Color _humLineColor(bool isDark) =>
@@ -61,18 +42,10 @@ Color _humLineColor(bool isDark) =>
 Color _ambientLineColor(bool isDark) =>
     isDark ? const Color(0xFFFF8A50) : const Color(0xFFE8622A);
 
-String _humFormatDateTime(DateTime dt) {
-  final d = dt.day.toString().padLeft(2, '0');
-  final m = dt.month.toString().padLeft(2, '0');
-  final h = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
-  final min = dt.minute.toString().padLeft(2, '0');
-  final p = dt.hour < 12 ? 'AM' : 'PM';
-  return '$d/$m/${dt.year}  $h:$min $p';
-}
+String _humFormatDateTime(DateTime dt) =>
+    DateFormat('MMM d, yyyy h:mm a').format(dt);
 
-String _humFormatDate(DateTime d) =>
-    '${d.day.toString().padLeft(2, '0')}/'
-    '${d.month.toString().padLeft(2, '0')}/${d.year}';
+String _humFormatDate(DateTime d) => DateFormat('MMM d, yyyy').format(d);
 
 String _humFormatTime(TimeOfDay t) {
   final h = t.hour == 0
@@ -166,10 +139,28 @@ double _humCompressX(double h, List<_HumGap> gaps, double blank) {
 const double _kHumFitLeftPad = 52;
 const double _kHumFitBottomPad = 60;
 
-const List<String> _kHumDayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const List<String> _kHumDayNames = [
+  'Mon',
+  'Tue',
+  'Wed',
+  'Thu',
+  'Fri',
+  'Sat',
+  'Sun',
+];
 const List<String> _kHumMonthNames = [
-  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
 ];
 
 String _humClock(DateTime d) {
@@ -188,11 +179,16 @@ class HumidityMonitoring extends StatefulWidget {
   final ValueChanged<double>? onMaxHumidityChanged;
   final SprinklerController? sprinklerController;
 
+  /// When true the screen is hosted inside the Monitoring hub, which owns the
+  /// top bar and the Temperature/Humidity switch.
+  final bool embeddedInHub;
+
   const HumidityMonitoring({
     super.key,
     this.onSwitchToTemperature,
     this.onMaxHumidityChanged,
     this.sprinklerController,
+    this.embeddedInHub = false,
   });
 
   @override
@@ -200,9 +196,11 @@ class HumidityMonitoring extends StatefulWidget {
 }
 
 class _HumidityMonitoringState extends State<HumidityMonitoring>
-    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+    with WidgetsBindingObserver {
   int _selectedTab = 1;
   int _selectedTimeRange = 2;
+  int _selectedHistorySection = 0; // 0 = air humidity, 1 = air temperature
+  DateTime? _lastUpdated;
   bool _isSprinklerLoading = false;
 
   late bool _isLoading;
@@ -215,10 +213,6 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
 
   double? _currentHumidity;
   double? _currentAmbient;
-  bool _showingAmbient = false;
-  late final AnimationController _fadeController;
-  late final Animation<double> _fadeAnimation;
-  Timer? _swapTimer;
 
   // static: keeps today's collected data across navigating away from and
   // back to this screen. These used to be per-instance fields, so leaving
@@ -368,7 +362,10 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
         'lastTs': _lastDocTs?.millisecondsSinceEpoch,
       });
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('${_prefsKey}_${AccountCachePolicy.designatedUid}', payload);
+      await prefs.setString(
+        '${_prefsKey}_${AccountCachePolicy.designatedUid}',
+        payload,
+      );
     } catch (e) {
       debugPrint('[Hum persist] failed: $e');
     }
@@ -379,7 +376,9 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     if (_minuteBufferToday.isNotEmpty || _syncing) return false;
     try {
       final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString('${_prefsKey}_${AccountCachePolicy.designatedUid}');
+      final raw = prefs.getString(
+        '${_prefsKey}_${AccountCachePolicy.designatedUid}',
+      );
       if (raw == null) return false;
       final m = jsonDecode(raw) as Map<String, dynamic>;
       if (m['day'] != SensorMemory.todayKey()) return false;
@@ -499,12 +498,6 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
       _minuteBufferToday.isNotEmpty &&
       _minuteBufferDayKey == SensorMemory.todayKey();
 
-  String get _humidityStatus =>
-      _readingStatus(_currentHumidity, _kHumLowNormal, _kHumHighNormal);
-
-  String get _airStatus =>
-      _readingStatus(_currentAmbient, _kAirLowNormal, _kAirHighNormal);
-
   late final List<Map<String, double>> _chartData;
 
   List<Map<String, double>> get _activeChartData {
@@ -547,12 +540,12 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     return _minuteBufferCustom;
   }
 
-
   DateTime? _customStart;
   DateTime? _customEnd;
   bool _zoomHumidity = false; // false = 0–100 %, true = 40–100 %
   bool _fitTodayToDay = false;
   bool _zoomAmbient = false; // false = 0–50 °C, true = 10–40 °C
+  bool _hasScrolledTempToNow = false;
   double? _holdX; // hours from range start of the held point
   double? _holdValue; // reading of the held hour
   bool _holdAmbient = false; // which graph is being held
@@ -594,19 +587,6 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     _connectionStatus = LiveSensorService.connectionStatus.value;
     _sensorStatus = LiveSensorService.sensorStatus.value;
     LiveSensorService.start();
-    _fadeController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 300),
-      value: 1.0,
-    );
-    _fadeAnimation = CurvedAnimation(
-      parent: _fadeController,
-      curve: Curves.easeInOut,
-    );
-    _swapTimer = Timer.periodic(
-      const Duration(seconds: 4),
-      (_) => _crossfadeToggle(),
-    );
     WidgetsBinding.instance.addObserver(this);
     _linkScroll(_todayChartScrollController, _todayTempScrollController);
     _linkScroll(_customChartScrollController, _customTempScrollController);
@@ -680,20 +660,18 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     super.didChangeDependencies();
     final enabled = TickerMode.valuesOf(context).enabled;
     if (enabled && !_wasTickerEnabled) {
-      // Screen is visible again after navigating away.
-      if (_selectedTimeRange != 2) {
-        setState(() {
-          _selectedTimeRange = 2; // go back to the Today tab
-          _clearStatsForRangeSwitch();
-        });
+      // Screen is visible again after navigating away. Keep the user's
+      // selected range (state preservation) and only sync Today's data when
+      // Today is the active view.
+      if (_selectedTimeRange == 2) {
+        _seedLivePointFromLatest();
+        _scrollToNowSoon();
+        unawaited(
+          _syncToday().then((_) {
+            if (mounted && _selectedTimeRange == 2) _scrollToNowSoon();
+          }),
+        );
       }
-      _seedLivePointFromLatest();
-      _scrollToNowSoon();
-      unawaited(
-        _syncToday().then((_) {
-          if (mounted && _selectedTimeRange == 2) _scrollToNowSoon();
-        }),
-      );
     }
     _wasTickerEnabled = enabled;
   }
@@ -741,7 +719,9 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
   // near it (so it doesn't yank the view while browsing older data).
   void _followLiveIfNear() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final c = _todayChartScrollController;
+      final c = _selectedHistorySection == 1
+          ? _todayTempScrollController
+          : _todayChartScrollController;
       if (!mounted || !c.hasClients || _selectedTimeRange != 2) return;
 
       final data = _activeChartData;
@@ -813,7 +793,9 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
 
     // Already loaded this hour: restore from memory, no Firestore reads.
     final cached = _rangeCache[rangeIndex];
-    if (AccountCachePolicy.canUseCache && cached != null && cached['key'] == rangeKey) {
+    if (AccountCachePolicy.canUseCache &&
+        cached != null &&
+        cached['key'] == rangeKey) {
       if (!mounted) return;
       setState(() {
         _minuteBufferCustom
@@ -963,7 +945,6 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
       }
 
       for (final data in readings) {
-
         final raw = data['ambientHumidity'];
         final timestamp = (data['timestamp'] as Timestamp?)?.toDate();
 
@@ -1335,7 +1316,10 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
 
     final firstHour = DateTime(start.year, start.month, start.day, start.hour);
 
-    final summaries = await MonitoringHistoryStore.hourly(firstHour, effectiveEnd);
+    final summaries = await MonitoringHistoryStore.hourly(
+      firstHour,
+      effectiveEnd,
+    );
     if (requestId != _rangeRequestId) return [];
     var hasGaps = false;
 
@@ -1406,7 +1390,8 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
 
       while (true) {
         final readings = await sensorHistoryPage(
-          cursor, segmentEnd.subtract(const Duration(milliseconds: 1)),
+          cursor,
+          segmentEnd.subtract(const Duration(milliseconds: 1)),
         );
 
         if (requestId != _rangeRequestId) return;
@@ -1607,6 +1592,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
 
     setState(() {
       _currentHumidity = humLive;
+      _lastUpdated = DateTime.now();
       _isLoading = false;
       _addLivePoint(humLive, data);
     });
@@ -1635,14 +1621,6 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     if (SprinklerMemory.activatedAt != null) {
       _startDurationTimer(SprinklerMemory.activatedAt!);
     }
-  }
-
-  Future<void> _crossfadeToggle() async {
-    if (!mounted || _currentAmbient == null) return;
-    await _fadeController.reverse();
-    if (!mounted) return;
-    setState(() => _showingAmbient = !_showingAmbient);
-    await _fadeController.forward();
   }
 
   void _startDurationTimer(DateTime activatedAt) {
@@ -1717,8 +1695,6 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     LiveSensorService.latestData.removeListener(_onLiveDataChanged);
     LiveSensorService.connectionStatus.removeListener(_onSharedStatusChanged);
     LiveSensorService.sensorStatus.removeListener(_onSharedStatusChanged);
-    _swapTimer?.cancel();
-    _fadeController.dispose();
     super.dispose();
   }
 
@@ -1821,8 +1797,16 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
 
         _stopDurationTimer(keepDuration: true);
       }
+      if (mounted) {
+        CustomSnackbar.show(
+          context: context,
+          message: turnOn
+              ? SprinklerMessages.starting
+              : SprinklerMessages.stopping,
+        );
+      }
     } catch (_) {
-      _showSnackBar("Failed to send sprinkler command");
+      _showSnackBar(SprinklerMessages.commandFailed);
     } finally {
       if (mounted) setState(() => _isSprinklerLoading = false);
     }
@@ -1834,74 +1818,28 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     }
   }
 
-  Color _cardBg(bool isDark) => isDark ? const Color(0xFF1E1E1E) : Colors.white;
-  Color _textPrimary(bool isDark) =>
-      isDark ? Colors.white : const Color(0xFF1B3A4B);
-  Color _textSecondary(bool isDark) =>
-      isDark ? Colors.white54 : Colors.grey.shade500;
-  Color _dividerColor(bool isDark) =>
-      isDark ? Colors.white12 : Colors.grey.shade200;
-
-  BoxDecoration _bentoCard(bool isDark, {Color? accentColor}) => BoxDecoration(
-    color: _cardBg(isDark),
-    borderRadius: BorderRadius.circular(20),
-    border: Border.all(
-      color:
-          accentColor?.withValues(alpha: 0.2) ??
-          (isDark
-              ? Colors.white.withValues(alpha: 0.07)
-              : Colors.grey.shade200),
-      width: 1.2,
-    ),
-    boxShadow: [
-      BoxShadow(
-        color:
-            accentColor?.withValues(alpha: isDark ? 0.15 : 0.08) ??
-            Colors.black.withValues(alpha: isDark ? 0.35 : 0.07),
-        blurRadius: 16,
-        offset: const Offset(0, 6),
-      ),
-      if (!isDark)
-        BoxShadow(
-          color: Colors.white.withValues(alpha: 0.9),
-          blurRadius: 1,
-          offset: const Offset(0, -1),
-        ),
-    ],
-  );
+  // Theme-aware helpers backed by the shared Prism tokens.
+  Color _textSecondary(bool isDark) => context.prism.textSecondary;
 
   Widget _buildConnectionBadge() {
-    final Color badgeColor;
-    final Color bgColor;
+    final StatusTone tone;
     if (_connectionStatus == "Live") {
-      badgeColor = Colors.green;
-      bgColor = Colors.green.shade100;
+      tone = StatusTone.success;
     } else if (_connectionStatus == "Reconnecting..." ||
         _connectionStatus == "Connecting...") {
-      badgeColor = Colors.orange;
-      bgColor = Colors.orange.shade100;
+      tone = StatusTone.warning;
     } else {
-      badgeColor = Colors.red;
-      bgColor = Colors.red.shade100;
+      tone = StatusTone.danger;
     }
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: bgColor,
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.circle, size: 8, color: badgeColor),
-          const SizedBox(width: 4),
-          Text(
-            _connectionStatus,
-            style: TextStyle(fontSize: 11, color: badgeColor),
-          ),
-        ],
-      ),
-    );
+    return StatusPill(label: _connectionStatus, tone: tone, dense: true);
+  }
+
+  Future<void> _refresh() async {
+    if (_selectedTimeRange == 2) {
+      await _syncToday();
+    } else {
+      await _loadMinuteChartForRange(_selectedTimeRange);
+    }
   }
 
   bool _isSprinklerDialogOpen = false;
@@ -1909,53 +1847,20 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
   Future<void> _confirmSprinkler() async {
     if (_isSprinklerLoading || _isSprinklerDialogOpen) return;
     _isSprinklerDialogOpen = true;
-
     final isOn = sprinklerNotifier.value;
-
-    if (_sensorStatus != "Sensor Online" && !isOn) {
-      await showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
-          title: const Row(
-            children: [
-              Icon(Icons.sensors_off, color: Colors.red, size: 20),
-              SizedBox(width: 8),
-              Text('Sensor Offline'),
-            ],
-          ),
-          content: const Text(
-            'Cannot activate the sprinkler while the sensor is offline. Please ensure the sensor is online and try again.',
-          ),
-          actions: [
-            ElevatedButton(
-              onPressed: () => Navigator.pop(ctx),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.red,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              child: const Text('OK', style: TextStyle(color: Colors.white)),
-            ),
-          ],
-        ),
+    try {
+      await handleManualSprinklerAction(
+        context,
+        isOn: isOn,
+        sensorOnline: _sensorStatus == 'Sensor Online',
+        dryingElapsed: widget.sprinklerController?.activeDryingElapsed,
+        activationError: LiveSensorService.manualSprinklerActivationError,
+        isStillCurrent: () => mounted && sprinklerNotifier.value == isOn,
+        onToggle: _toggleSprinkler,
       );
+    } finally {
       _isSprinklerDialogOpen = false;
-      return;
     }
-
-    final confirmed = await confirmManualSprinklerChange(
-      context,
-      turnOn: !isOn,
-      dryingElapsed: widget.sprinklerController?.activeDryingElapsed,
-    );
-
-    _isSprinklerDialogOpen = false;
-    if (!mounted || !confirmed || sprinklerNotifier.value != isOn) return;
-    await _toggleSprinkler(!isOn);
   }
 
   // ── Custom range picker ─────────────────────────────────────────────────────
@@ -2002,107 +1907,104 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return SingleChildScrollView(
-      physics: const AlwaysScrollableScrollPhysics(),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(padding: const EdgeInsets.all(16), child: AppTopBar()),
-          const SizedBox(height: 5),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+    return RefreshIndicator(
+      onRefresh: _refresh,
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 720),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _buildTitle(),
-                const SizedBox(height: 16),
-                CustomTabBar(
-                  selectedIndex: _selectedTab,
-                  tabs: const ['Temperature', 'Humidity'],
-                  onTabSelected: (index) {
-                    setState(() => _selectedTab = index);
-                    if (index == 0) widget.onSwitchToTemperature?.call();
-                  },
-                ),
-                const SizedBox(height: 16),
-                _buildReadingsHeader(isDark),
-                const SizedBox(height: 12),
-                _buildStatusCard(isDark),
-                const SizedBox(height: 12),
-                _buildTimeRangeSelector(isDark),
-                if (_selectedTimeRange == 3 &&
-                    _customStart != null &&
-                    _customEnd != null) ...[
-                  const SizedBox(height: 8),
-                  _buildCustomRangeBanner(),
+                if (!widget.embeddedInHub) ...[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 8, 12, 0),
+                    child: AppTopBar(title: 'Monitoring'),
+                  ),
                 ],
-                const SizedBox(height: 16),
-                _buildChart(isDark),
-                const SizedBox(height: 16),
-                _buildHumidityReview(isDark),
-                const SizedBox(height: 16),
-                _buildChart(isDark, ambient: true),
-                const SizedBox(height: 16),
-                _buildTemperatureReview(isDark),
-                const SizedBox(height: 24),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _buildTitle(),
+                      const SizedBox(height: 16),
+                      if (!widget.embeddedInHub) ...[
+                        CustomTabBar(
+                          selectedIndex: _selectedTab,
+                          tabs: const ['Temperature', 'Humidity'],
+                          onTabSelected: (index) {
+                            setState(() => _selectedTab = index);
+                            if (index == 0) {
+                              widget.onSwitchToTemperature?.call();
+                            }
+                          },
+                        ),
+                        const SizedBox(height: 16),
+                      ],
+                      const PrismSectionHeader(
+                        title: 'Current readings',
+                        subtitle:
+                            'Live air humidity, air temperature and sprinkler status',
+                      ),
+                      const SizedBox(height: 12),
+                      _buildStatusCard(isDark),
+                      const SizedBox(height: 20),
+                      const PrismSectionHeader(
+                        title: 'History',
+                        subtitle:
+                            'Charts and summaries for the selected time period',
+                      ),
+                      const SizedBox(height: 12),
+                      _buildTimeRangeSelector(isDark),
+                      if (_selectedTimeRange == 3 &&
+                          _customStart != null &&
+                          _customEnd != null) ...[
+                        const SizedBox(height: 8),
+                        _buildCustomRangeBanner(),
+                      ],
+                      const SizedBox(height: 16),
+                      PrismSegmentedTabs(
+                        tabs: const [
+                          'Air Humidity – DHT22',
+                          'Air Temperature – DHT22',
+                        ],
+                        icons: const [
+                          Icons.water_drop_outlined,
+                          Icons.thermostat_outlined,
+                        ],
+                        selectedIndex: _selectedHistorySection,
+                        onTabSelected: (index) => setState(() {
+                          _selectedHistorySection = index;
+                        }),
+                      ),
+                      const SizedBox(height: 12),
+                      if (_selectedHistorySection == 0) ...[
+                        _buildChart(isDark),
+                        const SizedBox(height: 16),
+                        _buildHumidityReview(isDark),
+                      ] else ...[
+                        _buildChart(isDark, ambient: true),
+                        const SizedBox(height: 16),
+                        _buildTemperatureReview(isDark),
+                      ],
+                      const SizedBox(height: 8),
+                    ],
+                  ),
+                ),
               ],
             ),
           ),
-        ],
+        ),
       ),
     );
   }
 
-  // "Current readings" title with the Analytics button on the right.
-  Widget _buildReadingsHeader(bool isDark) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Expanded(
-          child: Text(
-            'Current readings',
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 20,
-              fontWeight: FontWeight.bold,
-              color: isDark ? Colors.white : Colors.black87,
-            ),
-          ),
-        ),
-        TextButton(
-          onPressed: () {
-            Navigator.push(
-              context,
-              // Change AnalyticsScreen to your real class name
-              MaterialPageRoute(
-  builder: (_) =>
-      AnalyticsScreen(controller: widget.sprinklerController),
-),
-            );
-          },
-          style: TextButton.styleFrom(foregroundColor: _textPrimary(isDark)),
-          child: const Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                'Analytics',
-                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-              ),
-              SizedBox(width: 6),
-              Icon(Icons.arrow_forward, size: 18),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
   Widget _buildTitle() {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final color = isDark ? Colors.white : Colors.black;
+    final c = context.prism;
     final sensorOnline = _sensorStatus == "Sensor Online";
     final isNoInternet = _connectionStatus == "No Connection";
-    final sensorColor = sensorOnline ? Colors.green : Colors.red;
     // When there's no internet at all, the ESP32 might be perfectly fine —
     // we simply have no way to check it. Saying "Sensor Offline" in that
     // case wrongly implies the device itself is broken. Show the same
@@ -2111,220 +2013,267 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     final sensorLabel = isNoInternet
         ? "No Internet"
         : (sensorOnline ? "Sensor Online" : "Sensor Offline");
+    final sensorTone = isNoInternet
+        ? StatusTone.warning
+        : (sensorOnline ? StatusTone.success : StatusTone.danger);
+
+    final statusBadges = Wrap(
+      spacing: 8,
+      runSpacing: 6,
+      children: [
+        _buildConnectionBadge(),
+        StatusPill(
+          label: sensorLabel,
+          tone: sensorTone,
+          icon: sensorOnline ? Icons.sensors : Icons.sensors_off,
+          dense: true,
+        ),
+      ],
+    );
+
+    // The hub's segmented control already names the live section, so keep
+    // only the connection and sensor-status badges here.
+    if (widget.embeddedInHub) return statusBadges;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
           children: [
-            Icon(Icons.water_drop_outlined, size: 32, color: color),
-            const SizedBox(width: 12),
+            Icon(Icons.water_drop_outlined, size: 30, color: c.humidity),
+            const SizedBox(width: 10),
             Text(
               'Humidity',
-              style: TextStyle(
-                fontSize: 24,
-                fontWeight: FontWeight.w900,
-                color: color,
-              ),
+              style: PrismText.pageTitle.copyWith(color: c.textPrimary),
             ),
           ],
         ),
         const SizedBox(height: 8),
-        Row(
-          children: [
-            _buildConnectionBadge(),
-            const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: sensorColor.withValues(alpha: 0.15),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: sensorColor, width: 1),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    sensorOnline ? Icons.sensors : Icons.sensors_off,
-                    size: 12,
-                    color: sensorColor,
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    sensorLabel,
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: sensorColor,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
+        statusBadges,
       ],
     );
   }
 
   Widget _buildStatusCard(bool isDark) {
-    final showAmbient = _showingAmbient && _currentAmbient != null;
-    final valueLabel = showAmbient
-        ? '${_currentAmbient!.toStringAsFixed(1)}°C'
-        : (_currentHumidity != null
-              ? '${_currentHumidity!.toStringAsFixed(1)}%'
-              : '--');
-    final statusText = showAmbient ? _airStatus : _humidityStatus;
-    final statusColor = _statusColorFor(statusText);
+    final c = context.prism;
+    final hasHum = _currentHumidity != null;
+    final hasAir = _currentAmbient != null;
+    final humRange = monitoringPreferredRangeText(
+      MonitoringThresholds.humidityLow,
+      MonitoringThresholds.humidityHigh,
+      '%',
+    );
+    final airRange = monitoringPreferredRangeText(
+      MonitoringThresholds.airTempLow,
+      MonitoringThresholds.airTempHigh,
+      '°C',
+    );
+    final humSeverity = hasHum
+        ? monitoringSeverityFor(
+            _currentHumidity!,
+            low: MonitoringThresholds.humidityLow,
+            high: MonitoringThresholds.humidityHigh,
+            elevatedMargin: 5,
+            criticalMargin: 10,
+          )
+        : MonitoringSeverity.normal;
+    final airSeverity = hasAir
+        ? monitoringSeverityFor(
+            _currentAmbient!,
+            low: MonitoringThresholds.airTempLow,
+            high: MonitoringThresholds.airTempHigh,
+            elevatedMargin: 3,
+            criticalMargin: 6,
+          )
+        : MonitoringSeverity.normal;
+    StatusTone toneForSeverity(MonitoringSeverity severity) =>
+        switch (severity) {
+          MonitoringSeverity.normal => StatusTone.success,
+          MonitoringSeverity.low => StatusTone.info,
+          MonitoringSeverity.elevated => StatusTone.warning,
+          MonitoringSeverity.critical => StatusTone.danger,
+        };
+    final humTone = hasHum ? toneForSeverity(humSeverity) : StatusTone.neutral;
+    final airTone = hasAir ? toneForSeverity(airSeverity) : StatusTone.neutral;
+    final humFg = c.toneFg(humTone);
+    final airFg = c.toneFg(airTone);
+    final humLabel = hasHum ? monitoringSeverityLabel(humSeverity) : '';
+    final airLabel = hasAir ? monitoringSeverityLabel(airSeverity) : '';
+    final humCardStatus = _isLoading
+        ? null
+        : (hasHum ? (humLabel.isEmpty ? 'Live' : humLabel) : 'No reading');
+    final humText = hasHum ? '${_currentHumidity!.toStringAsFixed(1)}%' : '--';
+    final airText = hasAir ? '${_currentAmbient!.toStringAsFixed(1)}°C' : '--';
+    final airCardStatus = _isLoading
+        ? null
+        : (hasAir ? (airLabel.isEmpty ? 'Live' : airLabel) : 'No reading');
+    final humHint = hasHum
+        ? switch (humSeverity) {
+            MonitoringSeverity.low =>
+              'Low — air humidity is below the preferred range ($humRange). Check ventilation and bedding.',
+            MonitoringSeverity.elevated =>
+              'Elevated — air humidity is above the preferred range ($humRange). Improve airflow and ventilation.',
+            MonitoringSeverity.critical =>
+              _currentHumidity! > MonitoringThresholds.humidityHigh
+                  ? 'Critical — air humidity is far above the preferred range ($humRange). Improve airflow now.'
+                  : 'Critical — air humidity is far below the preferred range ($humRange). Check ventilation and bedding now.',
+            MonitoringSeverity.normal =>
+              'Normal — within the preferred range ($humRange).',
+          }
+        : '';
+    final airHint = hasAir
+        ? switch (airSeverity) {
+            MonitoringSeverity.low =>
+              'Low — air temperature is below the preferred range ($airRange). Keep the air warm.',
+            MonitoringSeverity.elevated =>
+              'Elevated — air temperature is above the preferred range ($airRange). Cool the air or add fans.',
+            MonitoringSeverity.critical =>
+              _currentAmbient! > MonitoringThresholds.airTempHigh
+                  ? 'Critical — air temperature is far above the preferred range ($airRange). Cool the air now or add fans.'
+                  : 'Critical — air temperature is far below the preferred range ($airRange). Keep the air warm now.',
+            MonitoringSeverity.normal =>
+              'Normal — within the preferred range ($airRange).',
+          }
+        : '';
+    final now = DateTime.now();
+    final dateLabel = DateFormat('MMM d, yyyy').format(now);
 
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-      decoration: _bentoCard(isDark),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        crossAxisAlignment: CrossAxisAlignment.center,
+    // Same live-reading design as the Dashboard: the reading and status pill
+    // on the left, with the date above the red Activate button on the right.
+    // Air temperature sits beside air humidity on wide screens and stacks
+    // below it on phones, always keeping both readings the same height.
+    final humidityCard = SensorReadingCard(
+      label: 'Air Humidity – DHT22',
+      value: humText,
+      icon: Icons.water_drop_outlined,
+      accent: c.humidity,
+      statusLabel: humCardStatus,
+      statusTone: humTone,
+      footer: 'Preferred $humRange',
+      loading: _isLoading,
+      muted: !hasHum,
+      trailing: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
         children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              FadeTransition(
-                opacity: _fadeAnimation,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(
-                          showAmbient
-                              ? Icons.thermostat_outlined
-                              : Icons.water_drop_outlined,
-                          size: 14,
-                          color: showAmbient ? Colors.orange : Colors.blue,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          showAmbient ? 'Ambient Temperature' : 'Ambient Humidity',
-                          style: TextStyle(
-                            color: _textSecondary(isDark),
-                            fontSize: 12,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      statusText,
-                      style: TextStyle(
-                        color: statusColor,
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    _isLoading
-                        ? const CircularProgressIndicator()
-                        : Text(
-                            valueLabel,
-                            style: TextStyle(
-                              fontSize: 40,
-                              fontWeight: FontWeight.bold,
-                              color: statusText.isEmpty
-                                  ? _textPrimary(isDark)
-                                  : statusColor,
-                            ),
-                          ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 6),
-              Row(
+          Text(
+            dateLabel,
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              color: c.textSecondary,
+              fontSize: 13,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          const SizedBox(height: 10),
+          SprinklerInlineControl(
+            controller: widget.sprinklerController,
+            desiredState: sprinklerNotifier,
+            loading: _isSprinklerLoading,
+            activatedAt: _sprinklerActivatedAt,
+            onPressed: _confirmSprinkler,
+          ),
+        ],
+      ),
+    );
+    final airCard = SensorReadingCard(
+      label: 'Air Temperature – DHT22',
+      value: airText,
+      icon: Icons.air,
+      accent: c.airTemp,
+      statusLabel: airCardStatus,
+      statusTone: hasAir ? airTone : StatusTone.neutral,
+      footer: 'Preferred $airRange',
+      loading: _isLoading,
+      muted: !hasAir,
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        LayoutBuilder(
+          builder: (context, constraints) {
+            // Side by side only when both readings and the sprinkler control
+            // still have comfortable room; phones stack them instead.
+            if (constraints.maxWidth < 600) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [humidityCard, const SizedBox(height: 12), airCard],
+              );
+            }
+            return IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  AnimatedContainer(
-                    duration: const Duration(milliseconds: 300),
-                    width: !showAmbient ? 16 : 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      color: !showAmbient
-                          ? Colors.blue
-                          : Colors.blue.withValues(alpha: 0.3),
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  AnimatedContainer(
-                    duration: const Duration(milliseconds: 300),
-                    width: showAmbient ? 16 : 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      color: showAmbient
-                          ? Colors.orange
-                          : Colors.orange.withValues(alpha: 0.3),
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                  ),
+                  Expanded(flex: 11, child: humidityCard),
+                  const SizedBox(width: 12),
+                  Expanded(flex: 9, child: airCard),
                 ],
               ),
-            ],
+            );
+          },
+        ),
+        const SizedBox(height: 6),
+        Padding(
+          padding: const EdgeInsets.only(left: 4),
+          child: LastUpdatedText(
+            timestamp:
+                _lastUpdated ?? ((hasHum || hasAir) ? DateTime.now() : null),
+            style: PrismText.caption.copyWith(color: c.textMuted),
           ),
-          // ... keep your existing right-hand Column (date + Activate button) here
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Text(
-                '${DateTime.now().day}-${DateTime.now().month}-${DateTime.now().year}',
-                style: TextStyle(color: _textSecondary(isDark), fontSize: 13),
+        ),
+        if (hasHum && humSeverity != MonitoringSeverity.normal)
+          _buildGuidanceRow(
+            icon: Icons.info_outline_rounded,
+            color: humFg,
+            text: humHint,
+          ),
+        if (hasAir && airSeverity != MonitoringSeverity.normal)
+          _buildGuidanceRow(
+            icon: Icons.info_outline_rounded,
+            color: airFg,
+            text: airHint,
+          ),
+        if ((hasHum || hasAir) &&
+            (!hasHum || humSeverity == MonitoringSeverity.normal) &&
+            (!hasAir || airSeverity == MonitoringSeverity.normal))
+          _buildGuidanceRow(
+            icon: Icons.check_circle_outline_rounded,
+            color: c.toneFg(StatusTone.success),
+            text: hasHum && hasAir
+                ? 'Both readings are within their preferred ranges.'
+                : hasHum
+                ? 'Air humidity is within its preferred range ($humRange).'
+                : 'Air temperature is within its preferred range ($airRange).',
+          ),
+      ],
+    );
+  }
+
+  Widget _buildGuidanceRow({
+    required IconData icon,
+    required Color color,
+    required String text,
+  }) {
+    final c = context.prism;
+    return Padding(
+      padding: const EdgeInsets.only(left: 4, top: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(icon, size: 14, color: color),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              text,
+              style: PrismText.caption.copyWith(
+                color: c.textSecondary,
+                height: 1.35,
               ),
-              const SizedBox(height: 10),
-              ValueListenableBuilder<bool>(
-                valueListenable: sprinklerNotifier,
-                builder: (context, isActive, _) => GestureDetector(
-                  onTap: _isSprinklerLoading ? null : _confirmSprinkler,
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 200),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 18,
-                      vertical: 10,
-                    ),
-                    decoration: BoxDecoration(
-                      color: _isSprinklerLoading
-                          ? Colors.grey.shade400
-                          : isActive
-                          ? Colors.green
-                          : const Color(0xFFD32F2F),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: _isSprinklerLoading
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                isActive ? Icons.check_circle : Icons.shower,
-                                color: Colors.white,
-                                size: 18,
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                isActive ? 'Active' : 'Activate',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 14,
-                                ),
-                              ),
-                            ],
-                          ),
-                  ),
-                ),
-              ),
-            ],
+            ),
           ),
         ],
       ),
@@ -2332,116 +2281,54 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
   }
 
   Widget _buildTimeRangeSelector(bool isDark) {
-    return Row(
-      children: List.generate(kHumidityTimeRanges.length, (index) {
-        final isSelected = _selectedTimeRange == index;
-        final isCustom = index == 3;
-        return Expanded(
-          child: GestureDetector(
-            onTap: () async {
-              setState(() {
-                _selectedTimeRange = index;
-                _clearStatsForRangeSwitch();
-              });
-              if (isCustom) {
-                await _showCustomRangePicker();
-              } else if (index == 2) {
-                unawaited(_syncToday());
-              } else {
-                _loadMinuteChartForRange(index);
-              }
-            },
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 200),
-              margin: EdgeInsets.only(
-                right: index < kHumidityTimeRanges.length - 1 ? 6 : 0,
-              ),
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              decoration: BoxDecoration(
-                color: isSelected ? const Color(0xFFE8622A) : _cardBg(isDark),
-                border: Border.all(
-                  color: isCustom && !isSelected
-                      ? const Color(0xFFE8622A).withValues(alpha: 0.5)
-                      : isSelected
-                      ? const Color(0xFFE8622A)
-                      : _dividerColor(isDark),
-                ),
-                borderRadius: BorderRadius.circular(20),
-                boxShadow: isSelected
-                    ? [
-                        BoxShadow(
-                          color: const Color(0xFFE8622A).withValues(alpha: 0.3),
-                          blurRadius: 8,
-                          offset: const Offset(0, 3),
-                        ),
-                      ]
-                    : [],
-              ),
-              alignment: Alignment.center,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (isCustom) ...[
-                    Icon(
-                      Icons.date_range_outlined,
-                      size: 11,
-                      color: isSelected
-                          ? Colors.white
-                          : const Color(0xFFE8622A),
-                    ),
-                    const SizedBox(width: 3),
-                  ],
-                  Text(
-                    kHumidityTimeRanges[index],
-                    style: TextStyle(
-                      color: isSelected
-                          ? Colors.white
-                          : isCustom
-                          ? const Color(0xFFE8622A)
-                          : _textSecondary(isDark),
-                      fontSize: 11,
-                      fontWeight: isSelected
-                          ? FontWeight.bold
-                          : FontWeight.normal,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      }),
+    return PrismSegmentedTabs(
+      tabs: kHumidityTimeRanges,
+      selectedIndex: _kHumidityRangeOrder.indexOf(_selectedTimeRange),
+      onTabSelected: (displayIndex) async {
+        final index = _kHumidityRangeOrder[displayIndex];
+        setState(() {
+          _selectedTimeRange = index;
+          _clearStatsForRangeSwitch();
+        });
+        if (index == 3) {
+          await _showCustomRangePicker();
+        } else if (index == 2) {
+          unawaited(_syncToday());
+        } else {
+          _loadMinuteChartForRange(index);
+        }
+      },
     );
   }
 
   Widget _buildCustomRangeBanner() {
+    final c = context.prism;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: const Color(0xFFE8622A).withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(
-          color: const Color(0xFFE8622A).withValues(alpha: 0.25),
-        ),
+        color: c.info.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: c.info.withValues(alpha: 0.30)),
       ),
       child: Row(
         children: [
-          const Icon(Icons.schedule, size: 14, color: Color(0xFFE8622A)),
+          Icon(Icons.schedule, size: 16, color: c.info),
           const SizedBox(width: 6),
           Expanded(
             child: Text(
               '${_humFormatDateTime(_customStart!)}  →  ${_humFormatDateTime(_customEnd!)}',
-              style: const TextStyle(
-                fontSize: 11,
-                color: Color(0xFFE8622A),
-                fontWeight: FontWeight.w500,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: c.info,
+                fontWeight: FontWeight.w600,
               ),
             ),
           ),
-          GestureDetector(
-            onTap: () {
+          IconButton(
+            tooltip: 'Clear custom range',
+            visualDensity: VisualDensity.compact,
+            onPressed: () {
               setState(() {
                 _customStart = null;
                 _customEnd = null;
@@ -2449,19 +2336,25 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
                 _clearStatsForRangeSwitch();
               });
             },
-            child: const Icon(Icons.close, size: 14, color: Color(0xFFE8622A)),
+            icon: Icon(Icons.close, size: 18, color: c.info),
           ),
         ],
       ),
     );
   }
 
-  void _scrollChartToNow() {
+  void _scrollChartToNow({bool ambient = false}) {
     if (!mounted || _fitTodayToDay) return;
-    final c = _todayChartScrollController;
+    final c = ambient
+        ? _todayTempScrollController
+        : _todayChartScrollController;
     if (!c.hasClients) {
       // Chart not mounted yet: allow the next build to try again.
-      _hasScrolledChartToNow = false;
+      if (ambient) {
+        _hasScrolledTempToNow = false;
+      } else {
+        _hasScrolledChartToNow = false;
+      }
       return;
     }
 
@@ -2476,9 +2369,10 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
 
   // Jumps to the latest reading after the next frame has been built.
   void _scrollToNowSoon() {
+    final ambient = _selectedHistorySection == 1;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _scrollChartToNow();
+      _scrollChartToNow(ambient: ambient);
     });
   }
 
@@ -2514,7 +2408,6 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
       _holdValue = null;
     });
   }
-
 
   // Air temperature points of the active data (only those that have one).
   List<Map<String, double>> get _ambientChartData => [
@@ -2567,49 +2460,114 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
         _isLoading || (_selectedTimeRange != 2 && _minuteCustomLoading);
 
     // The scroll view is destroyed in these cases, so the next time the Today
-    // chart appears it must jump to the latest reading again. The humidity
-    // graph drives this; the temperature graph follows its scrolling.
-    if (!ambient && (!isTodayTab || _fitTodayToDay || isBusy || data.isEmpty)) {
-      _hasScrolledChartToNow = false;
+    // chart appears it must jump to the latest reading again. Each sensor
+    // section keeps its own scroll position and first-scroll flag.
+    if (!isTodayTab || _fitTodayToDay || isBusy || data.isEmpty) {
+      if (ambient) {
+        _hasScrolledTempToNow = false;
+      } else {
+        _hasScrolledChartToNow = false;
+      }
     }
 
     Widget chartBody;
     if (isBusy) {
       chartBody = const Center(child: CircularProgressIndicator());
     } else if (data.isEmpty) {
-      chartBody = Center(
-        child: Text(
-          _selectedTimeRange == 2
-              ? "Waiting for live readings..."
-              : _rangeLoadFailed
-              ? "Could not load data. Tap the range again to retry."
-              : _rangeHasGaps
-              ? "Hourly history unavailable for this range."
-              : "No data for selected range",
-          style: TextStyle(color: _textSecondary(isDark)),
-        ),
+      chartBody = PrismEmptyState(
+        icon: _selectedTimeRange == 2
+            ? Icons.sensors
+            : (_rangeLoadFailed ? Icons.cloud_off : Icons.bar_chart),
+        title: _selectedTimeRange == 2
+            ? 'Waiting for live readings…'
+            : _rangeLoadFailed
+            ? 'Could not load this range'
+            : _rangeHasGaps
+            ? 'Hourly history unavailable'
+            : 'No data for this range',
+        message: _selectedTimeRange == 2
+            ? 'Readings will appear here as soon as they arrive.'
+            : _rangeLoadFailed
+            ? 'Check your connection, then try loading this range again.'
+            : null,
+        actionLabel: _selectedTimeRange != 2 && _rangeLoadFailed
+            ? 'Retry'
+            : null,
+        onAction: _selectedTimeRange != 2 && _rangeLoadFailed
+            ? () => _loadMinuteChartForRange(_selectedTimeRange)
+            : null,
       );
     } else if (isTodayTab && _fitTodayToDay) {
       // Preserve the full midnight-to-midnight timeline, including gaps.
-      chartBody = ClipRect(
-        child: RepaintBoundary(
-          child: CustomPaint(
-            painter: _HumidityChartPainter(
-              data: List.from(data),
-              isDark: isDark,
-              color: lineColor,
-              valueKey: valueKey,
-              yMin: yMin,
-              yMax: yMax,
-              yStep: yStep,
-              unit: unit,
-              xDomainMin: 0,
-              xDomainMax: 24,
-              fitMode: true,
-              gapHours: _kHumGapHours,
-              gapBlankHours: double.infinity,
+      chartBody = LayoutBuilder(
+        builder: (context, c) => GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapUp: (d) => _holdAt(
+            d.localPosition.dx,
+            c.maxWidth,
+            24,
+            data,
+            valueKey,
+            ambient,
+          ),
+          onDoubleTap: _endHold,
+          onHorizontalDragStart: (d) => _holdAt(
+            d.localPosition.dx,
+            c.maxWidth,
+            24,
+            data,
+            valueKey,
+            ambient,
+          ),
+          onHorizontalDragUpdate: (d) => _holdAt(
+            d.localPosition.dx,
+            c.maxWidth,
+            24,
+            data,
+            valueKey,
+            ambient,
+          ),
+          onLongPressStart: (d) => _holdAt(
+            d.localPosition.dx,
+            c.maxWidth,
+            24,
+            data,
+            valueKey,
+            ambient,
+          ),
+          onLongPressMoveUpdate: (d) => _holdAt(
+            d.localPosition.dx,
+            c.maxWidth,
+            24,
+            data,
+            valueKey,
+            ambient,
+          ),
+          onLongPressEnd: (_) => _endHold(),
+          onLongPressCancel: _endHold,
+          child: ClipRect(
+            child: RepaintBoundary(
+              child: CustomPaint(
+                painter: _HumidityChartPainter(
+                  data: List.from(data),
+                  isDark: isDark,
+                  color: lineColor,
+                  valueKey: valueKey,
+                  yMin: yMin,
+                  yMax: yMax,
+                  yStep: yStep,
+                  unit: unit,
+                  xDomainMin: 0,
+                  xDomainMax: 24,
+                  fitMode: true,
+                  holdX: _holdAmbient == ambient ? _holdX : null,
+                  holdValue: _holdAmbient == ambient ? _holdValue : null,
+                  gapHours: _kHumGapHours,
+                  gapBlankHours: double.infinity,
+                ),
+                child: const SizedBox(height: 320, width: double.infinity),
+              ),
             ),
-            child: const SizedBox(height: 320, width: double.infinity),
           ),
         ),
       );
@@ -2617,10 +2575,17 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
       // Center the view on the current time once per load, so opening
       // the tab shows "now" instead of midnight — swipe left to page
       // back through the rest of the day.
-      if (!ambient && !_hasScrolledChartToNow) {
-        _hasScrolledChartToNow = true;
+      final needsInitialScroll = ambient
+          ? !_hasScrolledTempToNow
+          : !_hasScrolledChartToNow;
+      if (needsInitialScroll) {
+        if (ambient) {
+          _hasScrolledTempToNow = true;
+        } else {
+          _hasScrolledChartToNow = true;
+        }
         WidgetsBinding.instance.addPostFrameCallback(
-          (_) => _scrollChartToNow(),
+          (_) => _scrollChartToNow(ambient: ambient),
         );
       }
       final endHours = _todayEndHours();
@@ -2665,7 +2630,13 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
           // Fixed overlay so the axis labels stay visible on the left edge
           // of the card while the chart itself scrolls.
           Positioned.fill(
-            child: _buildFixedYAxisLabels(isDark, yMax, yStep, unit, yMin: yMin),
+            child: _buildFixedYAxisLabels(
+              isDark,
+              yMax,
+              yStep,
+              unit,
+              yMin: yMin,
+            ),
           ),
         ],
       );
@@ -2675,6 +2646,31 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
       chartBody = LayoutBuilder(
         builder: (context, c) => GestureDetector(
           behavior: HitTestBehavior.opaque,
+          onTapUp: (d) => _holdAt(
+            d.localPosition.dx,
+            c.maxWidth,
+            spanHours,
+            data,
+            valueKey,
+            ambient,
+          ),
+          onDoubleTap: _endHold,
+          onHorizontalDragStart: (d) => _holdAt(
+            d.localPosition.dx,
+            c.maxWidth,
+            spanHours,
+            data,
+            valueKey,
+            ambient,
+          ),
+          onHorizontalDragUpdate: (d) => _holdAt(
+            d.localPosition.dx,
+            c.maxWidth,
+            spanHours,
+            data,
+            valueKey,
+            ambient,
+          ),
           onLongPressStart: (d) => _holdAt(
             d.localPosition.dx,
             c.maxWidth,
@@ -2791,99 +2787,162 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
       );
     }
 
-    return Container(
-      decoration: _bentoCard(isDark, accentColor: lineColor),
-      padding: const EdgeInsets.all(12),
+    final c = context.prism;
+    final focusLabel = ambient ? 'Focus 10–40 °C' : 'Focus 40–100%';
+    final preferredRange = monitoringPreferredRangeText(
+      ambient
+          ? MonitoringThresholds.airTempLow
+          : MonitoringThresholds.humidityLow,
+      ambient
+          ? MonitoringThresholds.airTempHigh
+          : MonitoringThresholds.humidityHigh,
+      unit,
+    );
+    return PrismCard(
+      accent: lineColor,
+      padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Icon(
-                ambient ? Icons.thermostat_outlined : Icons.water_drop_outlined,
-                color: lineColor,
-                size: 16,
+              Container(
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: lineColor.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Icon(
+                  ambient
+                      ? Icons.thermostat_outlined
+                      : Icons.water_drop_outlined,
+                  color: lineColor,
+                  size: 18,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  ambient
+                      ? 'Air Temperature – DHT22 (°C)'
+                      : 'Air Humidity – DHT22 (%)',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: PrismText.cardTitle.copyWith(color: c.textPrimary),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Container(
+                width: 10,
+                height: 10,
+                decoration: BoxDecoration(
+                  color: lineColor.withValues(alpha: 0.35),
+                  borderRadius: BorderRadius.circular(3),
+                  border: Border.all(color: lineColor.withValues(alpha: 0.7)),
+                ),
               ),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  ambient ? 'Ambient Temperature (°C)' : 'Ambient Humidity (%)',
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
+                  'Preferred range $preferredRange',
+                  style: PrismText.bodySmall.copyWith(
+                    color: c.textSecondary,
                     fontWeight: FontWeight.w600,
-                    color: _textPrimary(isDark),
                   ),
                 ),
               ),
-              if ((isTodayTab || isFitTab) && !isBusy && data.isNotEmpty) ...[
-                const SizedBox(width: 8),
-                GestureDetector(
-                  onTap: () => setState(() {
+            ],
+          ),
+          if ((isTodayTab || isFitTab) && !isBusy && data.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                FilterChip(
+                  label: Text(
+                    zoom ? 'Show full range' : focusLabel,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  selectedColor: c.infoContainer,
+                  checkmarkColor: c.info,
+                  avatar: Icon(
+                    zoom ? Icons.zoom_out : Icons.zoom_in,
+                    size: 16,
+                    color: zoom ? c.info : c.textSecondary,
+                  ),
+                  selected: zoom,
+                  onSelected: (_) => setState(() {
                     if (ambient) {
                       _zoomAmbient = !_zoomAmbient;
                     } else {
                       _zoomHumidity = !_zoomHumidity;
                     }
                   }),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: zoom
-                          ? const Color(0xFFE8622A).withValues(alpha: 0.12)
-                          : Colors.transparent,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: zoom
-                            ? const Color(0xFFE8622A)
-                            : _dividerColor(isDark),
+                ),
+                if (isTodayTab)
+                  FilterChip(
+                    label: const Text(
+                      'Show full day',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          zoom ? Icons.zoom_out : Icons.zoom_in,
-                          size: 14,
-                          color: zoom
-                              ? const Color(0xFFE8622A)
-                              : _textSecondary(isDark),
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          zoom ? 'Zoom out axis' : 'Zoom axis',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: zoom
-                                ? const Color(0xFFE8622A)
-                                : _textSecondary(isDark),
-                          ),
-                        ),
-                      ],
+                    selectedColor: c.infoContainer,
+                    checkmarkColor: c.info,
+                    avatar: Icon(
+                      Icons.fit_screen,
+                      size: 16,
+                      color: _fitTodayToDay ? c.info : c.textSecondary,
                     ),
+                    selected: _fitTodayToDay,
+                    onSelected: (selected) => setState(() {
+                      _fitTodayToDay = selected;
+                      _hasScrolledChartToNow = false;
+                      _hasScrolledTempToNow = false;
+                    }),
+                  ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 8),
+          SizedBox(height: 320, width: double.infinity, child: chartBody),
+          if (!isBusy && data.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Icon(
+                    Icons.touch_app_outlined,
+                    size: 15,
+                    color: c.textMuted,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    isTodayTab && !_fitTodayToDay
+                        ? 'Swipe left or right to scroll through the day. '
+                              'Show full day lets you tap or drag to inspect '
+                              'a reading; double-tap to clear.'
+                        : 'Tap or drag on the chart to inspect a reading; '
+                              'double-tap to clear.',
+                    style: PrismText.caption.copyWith(color: c.textMuted),
                   ),
                 ),
               ],
-            ],
-          ),
-          if (isTodayTab)
-            Align(
-              alignment: Alignment.centerRight,
-              child: FilterChip(
-                label: const Text('12 AM–12 AM', style: TextStyle(fontSize: 11)),
-                avatar: const Icon(Icons.fit_screen, size: 16),
-                selected: _fitTodayToDay,
-                onSelected: (selected) => setState(() {
-                  _fitTodayToDay = selected;
-                  _hasScrolledChartToNow = false;
-                }),
-              ),
             ),
-          const SizedBox(height: 8),
-          SizedBox(height: 320, width: double.infinity, child: chartBody),
+          ],
         ],
       ),
     );
@@ -2902,28 +2961,29 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     const double topPadding = 8;
     const double bottomPadding = 44;
     const double chartHeight = 320 - topPadding - bottomPadding;
+    final c = context.prism;
     final labelStyle = TextStyle(
-      color: isDark ? Colors.white54 : Colors.grey.shade500,
-      fontSize: 10,
-      fontWeight: FontWeight.w500,
+      color: c.textSecondary,
+      fontSize: 12,
+      fontWeight: FontWeight.w600,
     );
     final steps = [for (double v = yMin; v <= yMax + 1e-9; v += yStep) v];
     return IgnorePointer(
       child: Stack(
         children: steps.map((v) {
-          final y = topPadding +
+          final y =
+              topPadding +
               chartHeight -
               ((v - yMin) / (yMax - yMin)) * chartHeight;
           return Positioned(
             // 0 sits just above the baseline so it never covers the
             // first date/time label
-            top: v == yMin ? y - 18 : y - 8,
+            top: v == yMin ? y - 20 : y - 9,
             left: 0,
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
               decoration: BoxDecoration(
-                color: (isDark ? const Color(0xFF1E1E1E) : Colors.white)
-                    .withValues(alpha: 0.85),
+                color: c.surface.withValues(alpha: 0.88),
                 borderRadius: BorderRadius.circular(4),
               ),
               child: Text('${v.round()}$unit', style: labelStyle),
@@ -2932,6 +2992,30 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
         }).toList(),
       ),
     );
+  }
+
+  Color _readingStatusColor(
+    double? value, {
+    required double low,
+    required double high,
+    required double elevatedMargin,
+    required double criticalMargin,
+  }) {
+    final c = context.prism;
+    if (value == null) return c.textMuted;
+    final tone = switch (monitoringSeverityFor(
+      value,
+      low: low,
+      high: high,
+      elevatedMargin: elevatedMargin,
+      criticalMargin: criticalMargin,
+    )) {
+      MonitoringSeverity.normal => StatusTone.success,
+      MonitoringSeverity.low => StatusTone.info,
+      MonitoringSeverity.elevated => StatusTone.warning,
+      MonitoringSeverity.critical => StatusTone.danger,
+    };
+    return c.toneFg(tone);
   }
 
   Widget _buildHumidityReview(bool isDark) {
@@ -2970,12 +3054,11 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
         ? '${maxLabel.toStringAsFixed(1)}%'
         : '--';
 
-    // Same header style as the Temperature Review, in the humidity color.
-    final humidityColor = _humLineColor(isDark);
+    final c = context.prism;
+    final humidityColor = c.humidity;
 
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: _bentoCard(isDark, accentColor: const Color(0xFF00897B)),
+    return PrismCard(
+      accent: humidityColor,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -2984,7 +3067,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
               Container(
                 padding: const EdgeInsets.all(6),
                 decoration: BoxDecoration(
-                  color: humidityColor.withValues(alpha: 0.12),
+                  color: humidityColor.withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Icon(
@@ -2994,12 +3077,22 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
                 ),
               ),
               const SizedBox(width: 8),
-              Text(
-                'Humidity Review',
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 15,
-                  color: _textPrimary(isDark),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Air Humidity – DHT22',
+                      style: PrismText.cardTitle.copyWith(color: c.textPrimary),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Summary for the selected period',
+                      style: PrismText.bodySmall.copyWith(
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -3008,27 +3101,39 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
           IntrinsicHeight(
             child: Row(
               children: [
-                _buildReviewStat(
-                  'Average',
-                  avgDisplay,
-                  const Color(0xFFE8622A),
-                  isDark,
-                ),
-                VerticalDivider(color: _dividerColor(isDark), thickness: 1),
+                _buildReviewStat('Average', avgDisplay, c.info, isDark),
+                VerticalDivider(color: c.border, thickness: 1),
                 _buildReviewStat(
                   'Lowest',
                   minDisplay,
-                  const Color(0xFF1B3A4B),
+                  _readingStatusColor(
+                    minLabel,
+                    low: MonitoringThresholds.humidityLow,
+                    high: MonitoringThresholds.humidityHigh,
+                    elevatedMargin: 5,
+                    criticalMargin: 10,
+                  ),
                   isDark,
                 ),
-                VerticalDivider(color: _dividerColor(isDark), thickness: 1),
-                _buildReviewStat('Highest', maxDisplay, Colors.red, isDark),
+                VerticalDivider(color: c.border, thickness: 1),
+                _buildReviewStat(
+                  'Highest',
+                  maxDisplay,
+                  _readingStatusColor(
+                    maxLabel,
+                    low: MonitoringThresholds.humidityLow,
+                    high: MonitoringThresholds.humidityHigh,
+                    elevatedMargin: 5,
+                    criticalMargin: 10,
+                  ),
+                  isDark,
+                ),
               ],
             ),
           ),
           const SizedBox(height: 10),
           _buildReviewFooter(
-            'Ambient Humidity',
+            'Air Humidity – DHT22',
             _selectedTimeRange == 2 ? _statCount : _rangeStatCount,
             isDark,
           ),
@@ -3037,7 +3142,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     );
   }
 
-  // e.g. "Ambient Humidity (1,234 readings)": how many readings the stats
+  // e.g. "Air humidity · 1,234 readings": how many readings the stats
   // above come from.
   Widget _buildReviewFooter(String sensor, int readings, bool isDark) {
     final count = readings.toString().replaceAllMapped(
@@ -3045,8 +3150,8 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
       (_) => ',',
     );
     return Text(
-      '$sensor ($count readings)',
-      style: TextStyle(fontSize: 11, color: _textSecondary(isDark)),
+      '$sensor · $count readings',
+      style: PrismText.caption.copyWith(color: _textSecondary(isDark)),
     );
   }
 
@@ -3074,11 +3179,11 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     }
 
     String show(double? v) => v != null ? '${v.toStringAsFixed(1)}°C' : '--';
-    final ambientColor = _ambientLineColor(isDark);
+    final c = context.prism;
+    final ambientColor = c.airTemp;
 
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: _bentoCard(isDark, accentColor: const Color(0xFFE8622A)),
+    return PrismCard(
+      accent: ambientColor,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -3087,7 +3192,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
               Container(
                 padding: const EdgeInsets.all(6),
                 decoration: BoxDecoration(
-                  color: ambientColor.withValues(alpha: 0.12),
+                  color: ambientColor.withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Icon(
@@ -3097,12 +3202,22 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
                 ),
               ),
               const SizedBox(width: 8),
-              Text(
-                'Temperature Review',
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 15,
-                  color: _textPrimary(isDark),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Air Temperature – DHT22',
+                      style: PrismText.cardTitle.copyWith(color: c.textPrimary),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Summary for the selected period',
+                      style: PrismText.bodySmall.copyWith(
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -3111,27 +3226,39 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
           IntrinsicHeight(
             child: Row(
               children: [
-                _buildReviewStat(
-                  'Average',
-                  show(avgLabel),
-                  const Color(0xFFE8622A),
-                  isDark,
-                ),
-                VerticalDivider(color: _dividerColor(isDark), thickness: 1),
+                _buildReviewStat('Average', show(avgLabel), c.info, isDark),
+                VerticalDivider(color: c.border, thickness: 1),
                 _buildReviewStat(
                   'Lowest',
                   show(minLabel),
-                  const Color(0xFF1B3A4B),
+                  _readingStatusColor(
+                    minLabel,
+                    low: MonitoringThresholds.airTempLow,
+                    high: MonitoringThresholds.airTempHigh,
+                    elevatedMargin: 3,
+                    criticalMargin: 6,
+                  ),
                   isDark,
                 ),
-                VerticalDivider(color: _dividerColor(isDark), thickness: 1),
-                _buildReviewStat('Highest', show(maxLabel), Colors.red, isDark),
+                VerticalDivider(color: c.border, thickness: 1),
+                _buildReviewStat(
+                  'Highest',
+                  show(maxLabel),
+                  _readingStatusColor(
+                    maxLabel,
+                    low: MonitoringThresholds.airTempLow,
+                    high: MonitoringThresholds.airTempHigh,
+                    elevatedMargin: 3,
+                    criticalMargin: 6,
+                  ),
+                  isDark,
+                ),
               ],
             ),
           ),
           const SizedBox(height: 10),
           _buildReviewFooter(
-            'Ambient Temperature',
+            'Air Temperature – DHT22',
             _selectedTimeRange == 2 ? _aStatCount : _rangeAStatCount,
             isDark,
           ),
@@ -3146,25 +3273,15 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
     Color valueColor,
     bool isDark,
   ) {
+    final c = context.prism;
     return Expanded(
       child: Column(
         children: [
-          Text(
-            label,
-            style: TextStyle(
-              color: valueColor,
-              fontSize: 13,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
+          Text(label, style: PrismText.label.copyWith(color: c.textSecondary)),
           const SizedBox(height: 8),
           Text(
             value,
-            style: TextStyle(
-              fontSize: 22,
-              fontWeight: FontWeight.bold,
-              color: _textPrimary(isDark),
-            ),
+            style: PrismText.metricValueSmall.copyWith(color: valueColor),
           ),
         ],
       ),
@@ -3266,9 +3383,7 @@ class _HumidityCustomRangeSheetState extends State<_HumidityCustomRangeSheet> {
       firstDate: _firstAllowedDate(now),
       lastDate: now,
       builder: (ctx, child) => Theme(
-        data: Theme.of(ctx).copyWith(
-          colorScheme: const ColorScheme.light(primary: Color(0xFFE8622A)),
-        ),
+        data: Theme.of(ctx).copyWith(colorScheme: Theme.of(ctx).colorScheme),
         child: child!,
       ),
     );
@@ -3284,9 +3399,7 @@ class _HumidityCustomRangeSheetState extends State<_HumidityCustomRangeSheet> {
       builder: (ctx, child) => MediaQuery(
         data: MediaQuery.of(ctx).copyWith(alwaysUse24HourFormat: false),
         child: Theme(
-          data: Theme.of(ctx).copyWith(
-            colorScheme: const ColorScheme.light(primary: Color(0xFFE8622A)),
-          ),
+          data: Theme.of(ctx).copyWith(colorScheme: Theme.of(ctx).colorScheme),
           child: child!,
         ),
       ),
@@ -3297,10 +3410,11 @@ class _HumidityCustomRangeSheetState extends State<_HumidityCustomRangeSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.prism;
     return Container(
-      decoration: const BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
       ),
       padding: EdgeInsets.only(
         left: 24,
@@ -3317,7 +3431,7 @@ class _HumidityCustomRangeSheetState extends State<_HumidityCustomRangeSheet> {
               width: 40,
               height: 4,
               decoration: BoxDecoration(
-                color: Colors.grey.shade300,
+                color: c.border,
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
@@ -3325,33 +3439,30 @@ class _HumidityCustomRangeSheetState extends State<_HumidityCustomRangeSheet> {
           const SizedBox(height: 20),
           Row(
             children: [
-              const Icon(Icons.date_range, color: Color(0xFFE8622A), size: 20),
+              Icon(Icons.date_range, color: c.info, size: 20),
               const SizedBox(width: 8),
-              const Expanded(
+              Expanded(
                 child: Text(
-                  'Custom Date Range',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                    color: Color(0xFF1B3A4B),
+                  'Custom date range',
+                  style: PrismText.cardTitle.copyWith(
+                    fontSize: 17,
+                    color: c.textPrimary,
                   ),
                 ),
               ),
-              GestureDetector(
-                // Returning `false` tells the caller this sheet was
-                // dismissed without applying a range, so the parent
-                // can snap the selected tab back to Today.
-                onTap: () => Navigator.pop(context, false),
-                child: Icon(Icons.close, color: Colors.grey.shade400, size: 22),
+              IconButton(
+                tooltip: 'Close',
+                onPressed: () => Navigator.pop(context, false),
+                icon: Icon(Icons.close, color: c.textSecondary, size: 22),
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          const Text(
+          const SizedBox(height: 4),
+          Text(
             'Select dates within the past 31 days.',
-            style: TextStyle(fontSize: 12, color: Colors.black54),
+            style: PrismText.bodySmall.copyWith(color: c.textSecondary),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 16),
           _rowLabel('From'),
           const SizedBox(height: 8),
           Row(
@@ -3372,16 +3483,12 @@ class _HumidityCustomRangeSheetState extends State<_HumidityCustomRangeSheet> {
           const SizedBox(height: 12),
           Row(
             children: [
-              Expanded(child: Divider(color: Colors.grey.shade200)),
+              Expanded(child: Divider(color: c.border)),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Icon(
-                  Icons.arrow_downward,
-                  size: 16,
-                  color: Colors.grey.shade400,
-                ),
+                child: Icon(Icons.arrow_downward, size: 16, color: c.textMuted),
               ),
-              Expanded(child: Divider(color: Colors.grey.shade200)),
+              Expanded(child: Divider(color: c.border)),
             ],
           ),
           const SizedBox(height: 12),
@@ -3402,16 +3509,16 @@ class _HumidityCustomRangeSheetState extends State<_HumidityCustomRangeSheet> {
               ),
             ],
           ),
-                   if (_error != null) ...[
+          if (_error != null) ...[
             const SizedBox(height: 10),
             Row(
               children: [
-                const Icon(Icons.error_outline, size: 14, color: Colors.red),
+                Icon(Icons.error_outline, size: 14, color: c.danger),
                 const SizedBox(width: 4),
                 Expanded(
                   child: Text(
                     _error!,
-                    style: const TextStyle(color: Colors.red, fontSize: 12),
+                    style: TextStyle(color: c.danger, fontSize: 12.5),
                   ),
                 ),
               ],
@@ -3421,7 +3528,7 @@ class _HumidityCustomRangeSheetState extends State<_HumidityCustomRangeSheet> {
           SizedBox(
             width: double.infinity,
             height: 48,
-            child: ElevatedButton(
+            child: FilledButton(
               onPressed: _isValid
                   ? () {
                       // Recheck if the sheet was left open across midnight.
@@ -3435,20 +3542,14 @@ class _HumidityCustomRangeSheetState extends State<_HumidityCustomRangeSheet> {
                       widget.onApply(_fullStart, _effectiveEnd);
                     }
                   : null,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFFE8622A),
-                disabledBackgroundColor: Colors.grey.shade300,
+              style: FilledButton.styleFrom(
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12),
                 ),
               ),
               child: const Text(
-                'Apply Range',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 15,
-                ),
+                'Apply range',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
               ),
             ),
           ),
@@ -3457,15 +3558,18 @@ class _HumidityCustomRangeSheetState extends State<_HumidityCustomRangeSheet> {
     );
   }
 
-  Widget _rowLabel(String text) => Text(
-    text,
-    style: TextStyle(
-      fontSize: 12,
-      fontWeight: FontWeight.w600,
-      color: Colors.grey.shade500,
-      letterSpacing: 0.5,
-    ),
-  );
+  Widget _rowLabel(String text) {
+    final c = context.prism;
+    return Text(
+      text,
+      style: TextStyle(
+        fontSize: 12.5,
+        fontWeight: FontWeight.w600,
+        color: c.textSecondary,
+        letterSpacing: 0.5,
+      ),
+    );
+  }
 }
 
 // ── Date/time chip ────────────────────────────────────────────────────────────
@@ -3483,34 +3587,38 @@ class _HumidityDateTimeChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.prism;
     return Expanded(
-      child: GestureDetector(
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          decoration: BoxDecoration(
-            color: const Color(0xFFE8622A).withValues(alpha: 0.06),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: const Color(0xFFE8622A).withValues(alpha: 0.3),
+      child: Material(
+        color: c.surfaceAlt,
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 46),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: c.border),
             ),
-          ),
-          child: Row(
-            children: [
-              Icon(icon, size: 14, color: const Color(0xFFE8622A)),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  label,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF1B3A4B),
+            child: Row(
+              children: [
+                Icon(icon, size: 16, color: c.info),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                    overflow: TextOverflow.ellipsis,
                   ),
-                  overflow: TextOverflow.ellipsis,
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -3729,8 +3837,8 @@ class _HumidityChartPainter extends CustomPainter {
 
     if (showYAxisLabels) {
       final labelStyle = TextStyle(
-        color: isDark ? Colors.white54 : Colors.grey.shade500,
-        fontSize: 10,
+        color: isDark ? Colors.white70 : Colors.grey.shade700,
+        fontSize: 12,
       );
       for (final v in _ySteps) {
         final tp = TextPainter(
@@ -3755,8 +3863,8 @@ class _HumidityChartPainter extends CustomPainter {
               : Colors.grey.shade100
           ..strokeWidth = 0.8;
         final hourLabelStyle = TextStyle(
-          color: isDark ? Colors.white38 : Colors.grey.shade400,
-          fontSize: 9,
+          color: isDark ? Colors.white70 : Colors.grey.shade700,
+          fontSize: 12,
         );
         if (rangeStart == null) {
           final pxPerHourToday = chartWidth / domainSpan;
@@ -3809,7 +3917,7 @@ class _HumidityChartPainter extends CustomPainter {
               tp.paint(canvas, Offset(labelX, topPadding + chartHeight + 2));
             }
           }
-                  } else if (fitMode && domainMax < _kHumHourlyMinSpanHours) {
+        } else if (fitMode && domainMax < _kHumHourlyMinSpanHours) {
           // New week / new month: under 6 hours, label every few minutes.
           final start = rangeStart!;
           final int stepMin = domainMax <= 0.1
@@ -3828,7 +3936,7 @@ class _HumidityChartPainter extends CustomPainter {
             ..strokeWidth = 1;
           final dateLabelStyle = TextStyle(
             color: isDark ? Colors.white70 : Colors.grey.shade700,
-            fontSize: 9,
+            fontSize: 12,
             fontWeight: FontWeight.w600,
           );
 
@@ -3883,7 +3991,7 @@ class _HumidityChartPainter extends CustomPainter {
             ..strokeWidth = 1;
           final dateLabelStyle = TextStyle(
             color: isDark ? Colors.white70 : Colors.grey.shade700,
-            fontSize: 9,
+            fontSize: 12,
             fontWeight: FontWeight.w600,
           );
 
@@ -4100,8 +4208,8 @@ class _HumidityChartPainter extends CustomPainter {
 
     // Draw a time label below EVERY recent 10-second reading.
     final readingLabelStyle = TextStyle(
-      color: isDark ? Colors.white54 : Colors.grey.shade500,
-      fontSize: 9,
+      color: isDark ? Colors.white70 : Colors.grey.shade700,
+      fontSize: 12,
     );
 
     if (dots > 0) {

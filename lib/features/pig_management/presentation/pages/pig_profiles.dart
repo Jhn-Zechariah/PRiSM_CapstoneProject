@@ -12,7 +12,9 @@ import '../cubits/weight_history_cubit.dart';
 import 'pig_information.dart';
 
 class PigProfilesScreen extends StatelessWidget {
-  const PigProfilesScreen({super.key});
+  final bool showBackButton;
+
+  const PigProfilesScreen({super.key, this.showBackButton = false});
 
   @override
   Widget build(BuildContext context) {
@@ -24,23 +26,31 @@ class PigProfilesScreen extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // Custom App Bar
-          const AppTopBar(),
+          AppTopBar(
+            title: 'Pig Profiles',
+            showBackButton: showBackButton,
+          ),
           const SizedBox(height: 16),
 
           CustomFeatureHeader(
             title: 'Pig Profiles',
             icon: Icons.savings_outlined,
-            trailing: IconButton(
-              icon: const Icon(Icons.add, size: 28),
-              color: isDarkMode ? Colors.white : Colors.black,
-              onPressed: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (context) => const PigInformationScreen(),
-                  ),
-                );
-              },
+            trailing: Semantics(
+              button: true,
+              label: 'Add Pig',
+              child: IconButton(
+                tooltip: 'Add Pig',
+                icon: const Icon(Icons.add, size: 28),
+                color: isDarkMode ? Colors.white : Colors.black,
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => const PigInformationScreen(),
+                    ),
+                  );
+                },
+              ),
             ),
           ),
           const SizedBox(height: 5),

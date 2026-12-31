@@ -211,7 +211,7 @@ class _NotificationControlsDialogState
             _buildSwitchRow(
               context: context,
               dotColor: Colors.blue[900]!,
-              label: 'High pig temperature alert',
+              label: 'High pig surface temperature alert',
               value: widget.canAccessSensors && isHighTempAlert,
               onChanged: (val) => setState(() => isHighTempAlert = val),
               isEnabled: isNotifEnabled && widget.canAccessSensors,
@@ -220,7 +220,7 @@ class _NotificationControlsDialogState
             _buildSwitchRow(
               context: context,
               dotColor: Colors.red[600]!,
-              label: 'High humidity alert',
+              label: 'High air humidity alert',
               value: widget.canAccessSensors && isHighHumidityAlert,
               onChanged: (val) => setState(() => isHighHumidityAlert = val),
               isEnabled: isNotifEnabled && widget.canAccessSensors,

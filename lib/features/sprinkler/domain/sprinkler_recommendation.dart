@@ -424,8 +424,8 @@ SprinklerAdvice evaluateSprinkler({
   if (isRunning) {
     return advice(
       AdviceAction.spraying,
-      'Sprinkling in Progress',
-      'The controller reports that the sprinkler is running.',
+      'Sprinkler Running',
+      'The sprinkler is running.',
       conditionOverride: risk == null ? 'Sprinkler Running' : null,
     );
   }
@@ -440,7 +440,7 @@ SprinklerAdvice evaluateSprinkler({
   if (!readings.isComplete) {
     return advice(
       AdviceAction.unavailable,
-      'Unable to Assess Conditions',
+      'Conditions Unavailable',
       'Check the sensor or device connection for current readings.',
       conditionOverride: 'Data Unavailable',
     );
@@ -448,8 +448,8 @@ SprinklerAdvice evaluateSprinkler({
   if (!statusFresh || telemetry?.isRunning != false) {
     return advice(
       AdviceAction.unavailable,
-      'Unable to Assess Conditions',
-      'The sprinkler’s current status is unavailable. Check the controller.',
+      'Conditions Unavailable',
+      "The sprinkler's status isn't available. Check that the device is powered on and connected.",
       conditionOverride: 'Data Unavailable',
     );
   }
@@ -466,21 +466,21 @@ SprinklerAdvice evaluateSprinkler({
       return advice(
         AdviceAction.unavailable,
         'Check Last Sprinkling',
-        'The sprinkler’s stop time is unavailable. Check the sprinkler and the pig before considering more cooling.',
+        "The last stop time isn't available. Check the sprinkler and the pig before sprinkling again.",
       );
     }
     if (waiting != null) {
       return advice(
         AdviceAction.wait,
-        'Reassess After',
-        'Allow the pig to dry before considering another cooling cycle.',
+        'Check Again After',
+        'Let the pigs dry before sprinkling again.',
       );
     }
     if (!historyIsCurrent || extended) {
       return advice(
         AdviceAction.unavailable,
-        'Unable to Assess Conditions',
-        'Current sprinkler history is unavailable. Check the device and its connection before sprinkling again.',
+        'Conditions Unavailable',
+        "Sprinkler history isn't available. Check the device connection and try again.",
         conditionOverride: 'Data Unavailable',
       );
     }
@@ -488,7 +488,7 @@ SprinklerAdvice evaluateSprinkler({
       return advice(
         AdviceAction.monitor,
         'Check Water Supply',
-        'The water level is too low to start the sprinkler. Check the tank and monitor your pig.',
+        'Water level is low (15% or less). Refill the tank before turning on the sprinkler.',
       );
     }
     if (!highHumidity) {
@@ -517,7 +517,7 @@ SprinklerAdvice evaluateSprinkler({
       recovered ? 'No Additional Sprinkling Needed' : 'No Sprinkling Needed',
       recovered
           ? 'Current readings are in the normal range. Continue monitoring.'
-          : 'Current conditions do not require additional cooling.',
+          : 'Conditions are in the normal range, so the sprinkler can stay off.',
       conditionOverride: recovered ? 'Recovered' : null,
     );
   }

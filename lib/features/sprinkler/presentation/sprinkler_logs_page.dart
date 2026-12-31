@@ -232,12 +232,12 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
         'Time On',
         'Time Off',
         'Duration (sec)',
-        'Pig Temp On (°C)',
+        'Pig Surface Temperature On (°C)',
         'Humidity On (%)',
-        'Air Temp On (°C)',
-        'Pig Temp Off (°C)',
+        'Air Temperature On (°C)',
+        'Pig Surface Temperature Off (°C)',
         'Humidity Off (%)',
-        'Air Temp Off (°C)',
+        'Air Temperature Off (°C)',
         'Stop Reason',
       ],
       for (final run in runs)
@@ -308,7 +308,7 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                   children: [
                     if (!_controller.isActive)
                       const Text(
-                        'Sign in with the farm account to view sprinkler logs.',
+                        'Sign in with the farm account to view sprinkler history.',
                       )
                     else ...[
                       if (offline || failed)
@@ -319,7 +319,7 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                           ),
                           title: Text(
                             failed
-                                ? 'Could not sync sprinkler logs'
+                                ? 'Could not sync sprinkler history'
                                 : 'Offline · History may be out of date',
                           ),
                           trailing: TextButton(
@@ -691,9 +691,9 @@ class _RunReadings extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final readings = [
-      (Symbols.savings, 'Pig Surface Temp', measurements.surface, ' °C'),
+      (Symbols.savings, 'Pig surface temperature', measurements.surface, ' °C'),
       (Symbols.water_drop, 'Humidity', measurements.humidity, '%'),
-      (Symbols.thermostat, 'Air Temperature', measurements.air, ' °C'),
+      (Symbols.thermostat, 'Air temperature', measurements.air, ' °C'),
     ];
     return IntrinsicHeight(
       child: Row(

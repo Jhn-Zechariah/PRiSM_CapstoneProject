@@ -51,6 +51,24 @@ class SprinklerController extends ChangeNotifier {
   bool get historyIsCurrent => _cycleCurrent && _recentCurrent;
   bool get isActive => !_disposed && repository.isCurrentAccount;
 
+  /// Fallback when the bundled policy has not loaded yet. Matches
+  /// `sensorMaxAgeSeconds` in `functions/sprinkler_policy.json`.
+  static const Duration _fallbackSensorMaxAge = Duration(seconds: 30);
+  static bool _loadingPolicy = false;
+
+  /// The newest telemetry reading, but only when it reports a current device
+  /// state inside the existing freshness window. Null means the hardware state
+  /// has not been confirmed recently.
+  SprinklerTelemetry? get freshTelemetry {
+    final telemetry = readTelemetry();
+    if (telemetry == null) return null;
+    final now = DateTime.now().toUtc();
+    final maxAge = policy?.sensorMaxAge ?? _fallbackSensorMaxAge;
+    return telemetry.recent(now, maxAge, telemetry.receivedAt)
+        ? telemetry
+        : null;
+  }
+
   /// The known elapsed drying time at the moment a manual start is requested.
   Duration? get activeDryingElapsed {
     if (!isActive) return null;
@@ -65,6 +83,10 @@ class SprinklerController extends ChangeNotifier {
   }
 
   Future<void> _loadPolicy() async {
+    if (_loadingPolicy) return;
+    _loadingPolicy = true;
+    policyError = false;
+    notifyListeners();
     try {
       final raw = await rootBundle.loadString(
         'functions/sprinkler_policy.json',
@@ -75,12 +97,15 @@ class SprinklerController extends ChangeNotifier {
     } catch (error) {
       debugPrint('Could not load sprinkler guidance settings: $error');
       policyError = true;
+    } finally {
+      _loadingPolicy = false;
     }
     _refresh();
   }
 
   void retry() {
     if (!isActive) return;
+    if (policy == null) unawaited(_loadPolicy());
     final version = ++_subscriptionVersion;
     _cycleSubscription?.cancel();
     _recentSubscription?.cancel();

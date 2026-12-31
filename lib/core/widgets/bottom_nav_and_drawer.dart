@@ -1,12 +1,11 @@
 import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:curved_navigation_bar/curved_navigation_bar.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:material_symbols_icons/symbols.dart';
 import 'package:prism_app/core/services/account_cache_policy.dart';
+import 'package:prism_app/core/theme/app_theme.dart';
 import 'package:prism_app/core/widgets/confirmation_box.dart';
 import 'package:prism_app/features/sprinkler/data/sprinkler_repository.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_controller.dart';
@@ -29,9 +28,7 @@ import '../../features/auth/presentation/cubits/auth_cubit.dart';
 import '../../features/pig_management/presentation/cubits/pig_cubit.dart';
 import '../../features/pig_management/presentation/pages/pig_profiles.dart';
 import '../../features/auth/presentation/cubits/profile_cubit.dart';
-import '../../features/monitoring/presentation/pages/temperaturemonitoring.dart';
-import '../../features/monitoring/presentation/pages/humiditymonitoring.dart';
-
+import '../../features/monitoring/presentation/pages/monitoring_screen.dart';
 
 class AppNav extends StatefulWidget {
   final Function(ThemeMode selectedMode) onThemeToggle;
@@ -43,9 +40,16 @@ class AppNav extends StatefulWidget {
 }
 
 class _AppNavState extends State<AppNav> {
-  int selectedIndex = 2;
-  bool _showHumidity = false;
-  bool _showPigMeds = false;
+  // Primary tabs: Pigs (0), Monitoring (1), Home (2, center), Feeding (3),
+  // Healthcare (4).
+  static const int _monitoringTab = 1;
+  static const int _homeTab = 2;
+
+  int selectedIndex = _homeTab;
+  // Build a tab the first time it is opened so data-heavy screens such as
+  // Analytics and Reports do not load before the user visits them.
+  final Set<int> _visitedTabs = {_homeTab};
+  MonitoringSection _monitoringSection = MonitoringSection.temperature;
   StreamSubscription<User?>? _authSubscription;
   String? _sensorAccessUid;
   SprinklerController? _sprinklerController;
@@ -57,12 +61,32 @@ class _AppNavState extends State<AppNav> {
 
   bool get _canAccessSprinklerHistory => _sprinklerController?.isActive == true;
 
-  final List<Widget> _navItems = const [
-    Icon(Symbols.savings, size: 30, color: Colors.white),
-    Icon(Symbols.thermostat, size: 30, color: Colors.white),
-    Icon(Symbols.home, size: 30, color: Colors.white),
-    Icon(Symbols.yoshoku, size: 30, color: Colors.white),
-    Icon(Symbols.mixture_med, size: 30, color: Colors.white),
+  static const List<NavigationDestination> _destinations = [
+    NavigationDestination(
+      icon: Icon(Icons.savings_outlined),
+      selectedIcon: Icon(Icons.savings),
+      label: 'Pigs',
+    ),
+    NavigationDestination(
+      icon: Icon(Icons.sensors_outlined),
+      selectedIcon: Icon(Icons.sensors),
+      label: 'Monitoring',
+    ),
+    NavigationDestination(
+      icon: Icon(Icons.home_outlined),
+      selectedIcon: Icon(Icons.home),
+      label: 'Home',
+    ),
+    NavigationDestination(
+      icon: Icon(Icons.restaurant_outlined),
+      selectedIcon: Icon(Icons.restaurant),
+      label: 'Feeding',
+    ),
+    NavigationDestination(
+      icon: Icon(Icons.monitor_heart_outlined),
+      selectedIcon: Icon(Icons.monitor_heart),
+      label: 'Healthcare',
+    ),
   ];
 
   @override
@@ -106,19 +130,25 @@ class _AppNavState extends State<AppNav> {
         return;
       }
       if (token.claims?['farm'] == true) {
-        final controller = _sprinklerController ?? SprinklerController(
-          repository: SprinklerRepository(user.uid, FirebaseFirestore.instance),
-          readTelemetry: LiveSensorService.readRecommendationTelemetry,
-          telemetryUpdates: Listenable.merge([
-            LiveSensorService.recommendationTelemetry,
-            LiveSensorService.sensorStatus,
-          ]),
-        );
+        final controller =
+            _sprinklerController ??
+            SprinklerController(
+              repository: SprinklerRepository(
+                user.uid,
+                FirebaseFirestore.instance,
+              ),
+              readTelemetry: LiveSensorService.readRecommendationTelemetry,
+              telemetryUpdates: Listenable.merge([
+                LiveSensorService.recommendationTelemetry,
+                LiveSensorService.sensorStatus,
+              ]),
+            );
         setState(() {
           _sensorAccessUid = verifiedOnline ? user.uid : null;
           _sprinklerController = controller;
         });
-      } else if (token.claims?['farm'] != true && _sprinklerController != null) {
+      } else if (token.claims?['farm'] != true &&
+          _sprinklerController != null) {
         _sprinklerController?.dispose();
         setState(() {
           _sensorAccessUid = null;
@@ -137,43 +167,117 @@ class _AppNavState extends State<AppNav> {
     super.dispose();
   }
 
+  void _selectTab(int index) {
+    setState(() {
+      selectedIndex = index;
+      _visitedTabs.add(index);
+    });
+  }
 
+  void _openMonitoring({required bool showHumidity}) {
+    setState(() {
+      selectedIndex = _monitoringTab;
+      _visitedTabs.add(_monitoringTab);
+      _monitoringSection = showHumidity
+          ? MonitoringSection.humidity
+          : MonitoringSection.temperature;
+    });
+  }
 
+  void _pushPage(Widget page) {
+    Navigator.push(context, MaterialPageRoute<void>(builder: (_) => page));
+  }
+
+  void _openUserProfile() {
+    _pushPage(
+      BlocProvider(
+        create: (_) => ProfileCubit(profileRepo: FirebaseProfileRepo()),
+        child: const MyProfile(),
+      ),
+    );
+  }
+
+  void _openIoTControl() {
+    if (!_canAccessSensors) return;
+    showDialog<void>(
+      context: context,
+      builder: (_) => const IoTControlsDialog(),
+    );
+  }
+
+  void _openSprinklerLogs() {
+    final controller = _sprinklerController;
+    if (controller == null || !controller.isActive) return;
+    _pushPage(SprinklerLogsPage(controller: controller));
+  }
+
+  void _openNotifications() {
+    showDialog<void>(
+      context: context,
+      builder: (_) => NotificationControlsDialog(
+        canAccessSensors: _canAccessSensors,
+      ),
+    );
+  }
+
+  Future<void> _openThemeSettings({bool closeDrawer = false}) async {
+    if (closeDrawer) Navigator.pop(context);
+    final prefs = await SharedPreferences.getInstance();
+    final savedThemeIndex = prefs.getInt('theme_mode') ?? 0;
+    final actualCurrentTheme =
+        savedThemeIndex >= 0 && savedThemeIndex < ThemeMode.values.length
+        ? ThemeMode.values[savedThemeIndex]
+        : ThemeMode.system;
+    if (!mounted) return;
+    showDialog<void>(
+      context: context,
+      builder: (_) => ThemeSettingsDialog(
+        currentTheme: actualCurrentTheme,
+        onThemeSelected: widget.onThemeToggle,
+      ),
+    );
+  }
+
+  Future<void> _confirmLogout({bool closeDrawer = false}) async {
+    final authCubit = context.read<AuthCubit>();
+    if (closeDrawer) Navigator.pop(context);
+    final shouldLogout = await showDialog<bool>(
+      context: context,
+      builder: (_) => const CustomConfirmDialog(
+        title: 'Confirm Logout',
+        content: 'Are you sure you want to log out?',
+        confirmText: 'Yes',
+        confirmColor: Colors.red,
+      ),
+    );
+    if (shouldLogout == true && mounted) {
+      authCubit.logout();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final isDarkMode = Theme.of(context).brightness == Brightness.dark;
-
-    final sprinklerController = _canAccessSprinklerHistory ? _sprinklerController : null;
+    final sprinklerController = _canAccessSprinklerHistory
+        ? _sprinklerController
+        : null;
     final List<Widget> screens = [
-      PigProfilesScreen(),
-      _showHumidity
-          ? HumidityMonitoring(
-        onSwitchToTemperature: () => setState(() => _showHumidity = false),
+      const PigProfilesScreen(showBackButton: false),
+      MonitoringScreen(
+        section: _monitoringSection,
+        onSectionChanged: (section) {
+          if (_monitoringSection == section) return;
+          setState(() => _monitoringSection = section);
+        },
+        canAccessReports: _canAccessSensors,
         sprinklerController: sprinklerController,
-        // 🔹 These now read from sprinklerNotifier directly inside the screen
-        // so no need to pass isActivated / onSprinklerChanged / onMaxChanged
-      )
-          : TemperatureMonitoring(
-              onSwitchToHumidity: () => setState(() => _showHumidity = true),
-              sprinklerController: sprinklerController,
-            ),
+      ),
       DashboardScreen(
         sprinklerController: sprinklerController,
+        onOpenMonitoring: () => _openMonitoring(showHumidity: false),
+        onOpenHumidityMonitoring: () => _openMonitoring(showHumidity: true),
       ),
-      const FeedingRecordsPage(),
-      _showPigMeds
-          ? pig_meds(
-        onSwitchToStock: () {
-          setState(() => _showPigMeds = false);
-        },
-      )
-      // FIX #12: meds_Stocks → MedicineStocksPage
-          : MedicineStocksPage(
-        onSwitchToPigMeds: () {
-          setState(() => _showPigMeds = true);
-        },
-      ),
+      const FeedingRecordsPage(showBackButton: false),
+      const _HealthcareFlow(startOnPigMeds: true, showBackButton: false),
     ];
 
     return BlocListener<AuthCubit, AuthState>(
@@ -185,27 +289,44 @@ class _AppNavState extends State<AppNav> {
               builder: (context) =>
                   LandingPage(onThemeToggle: widget.onThemeToggle),
             ),
-                (route) => false,
+            (route) => false,
           );
         } else if (state is Authenticated) {
-          // 🔹 NEW: explicit, trusted reload — don't rely solely on
+          // Explicit, trusted reload — don't rely solely on
           // userChanges() firing reliably during rapid logout/login cycles.
           context.read<PigCubit>().forceReload(state.user.uid);
           context.read<MedicineCubit>().forceReload(state.user.uid);
         }
       },
       child: Scaffold(
-        drawer: _buildCustomDrawer(isDarkMode),
-        body: SafeArea(child: screens[selectedIndex]),
-        bottomNavigationBar: _buildBottomNav(isDarkMode),
+        drawer: _buildCustomDrawer(),
+        // IndexedStack keeps each tab's state alive when switching tabs, so
+        // scroll position and selected filters are not lost.
+        body: SafeArea(
+          child: IndexedStack(
+            index: selectedIndex,
+            children: [
+              for (var i = 0; i < screens.length; i++)
+                TickerMode(
+                  enabled: i == selectedIndex,
+                  child: _visitedTabs.contains(i)
+                      ? screens[i]
+                      : const SizedBox.shrink(),
+                ),
+            ],
+          ),
+        ),
+        bottomNavigationBar: _buildBottomNav(),
       ),
     );
   }
 
-  Widget _buildCustomDrawer(bool isDark) {
+  Widget _buildCustomDrawer() {
+    final c = context.prism;
     return Drawer(
       child: Container(
-        color: isDark ? const Color(0xFF1E1E1E) : const Color(0xFF3B72FF),
+        // Brand navy works in both themes and keeps white text readable.
+        color: c.brandNavy,
         child: Column(
           children: [
             const SizedBox(height: 60),
@@ -251,99 +372,39 @@ class _AppNavState extends State<AppNav> {
               endIndent: 20,
             ),
             _drawerTile(Icons.person_outline, 'My Profile', () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (context) => BlocProvider(
-                    create: (context) =>
-                        ProfileCubit(profileRepo: FirebaseProfileRepo()),
-                    child: const MyProfile(),
-                  ),
-                ),
-              );
+              Navigator.pop(context);
+              _openUserProfile();
             }),
             _drawerTile(
-              Symbols.barcode_reader,
+              Icons.settings_input_antenna,
               'IoT Control',
               _canAccessSensors
                   ? () {
-                      if (!_canAccessSensors) return;
                       Navigator.pop(context);
-                      showDialog(
-                        context: context,
-                        builder: (_) => const IoTControlsDialog(),
-                      );
+                      _openIoTControl();
                     }
                   : null,
+              subtitle: _canAccessSensors
+                  ? null
+                  : 'Available on farm accounts only',
             ),
             if (_canAccessSprinklerHistory)
-              _drawerTile(Symbols.water_drop, 'Sprinkler Logs', () {
-                final controller = _sprinklerController;
-                if (controller == null || !controller.isActive) return;
+              _drawerTile(Icons.water_drop_outlined, 'Sprinkler Logs', () {
                 Navigator.pop(context);
-                Navigator.push(
-                  context,
-                  MaterialPageRoute<void>(
-                    builder: (_) => SprinklerLogsPage(controller: controller),
-                  ),
-                );
+                _openSprinklerLogs();
               }),
-            _drawerTile(Symbols.notifications_active, 'Notification', () {
+            _drawerTile(Icons.notifications_active_outlined, 'Notification', () {
               Navigator.pop(context);
-              showDialog(
-                context: context,
-                builder: (_) => NotificationControlsDialog(
-                  canAccessSensors: _canAccessSensors,
-                ),
-              );
+              _openNotifications();
             }),
-            _drawerTile(
-              Icons.brightness_6,
-              'Theme Settings',
-              () async {
-                final themeContext = context;
-                Navigator.pop(themeContext);
-
-                final prefs = await SharedPreferences.getInstance();
-                final savedThemeIndex = prefs.getInt('theme_mode') ?? 0;
-                final actualCurrentTheme =
-                ThemeMode.values[savedThemeIndex];
-
-                if (themeContext.mounted) {
-                  showDialog(
-                    context: themeContext,
-                    builder: (BuildContext context) => ThemeSettingsDialog(
-                      currentTheme: actualCurrentTheme,
-                      onThemeSelected: (selectedMode) {
-                        widget.onThemeToggle(selectedMode);
-                      },
-                    ),
-                  );
-                }
-              },
-            ),
+            _drawerTile(Icons.brightness_6_outlined, 'Theme Settings', () {
+              _openThemeSettings(closeDrawer: true);
+            }),
             const Spacer(),
             const Divider(color: Colors.white24),
-            _drawerTile(Icons.logout, 'Log Out', () async {
-              final authCubit = context.read<AuthCubit>();
-              Navigator.pop(context); // close the drawer first
-
-              // Same confirmation as the Log Out button on the profile page
-              final shouldLogout = await showDialog<bool>(
-                context: context,
-                builder: (context) => const CustomConfirmDialog(
-                  title: "Confirm Logout",
-                  content: "Are you sure you want to log out?",
-                  confirmText: "Yes",
-                  confirmColor: Colors.red,
-                ),
-              );
-
-              if (shouldLogout == true && mounted) {
-                authCubit.logout();
-              }
+            _drawerTile(Icons.logout, 'Log Out', () {
+              _confirmLogout(closeDrawer: true);
             }),
-            const SizedBox(height: 20),
             const SizedBox(height: 20),
           ],
         ),
@@ -351,32 +412,79 @@ class _AppNavState extends State<AppNav> {
     );
   }
 
-  Widget _drawerTile(IconData icon, String title, VoidCallback? onTap) {
+  Widget _drawerTile(
+    IconData icon,
+    String title,
+    VoidCallback? onTap, {
+    String? subtitle,
+  }) {
+    final enabled = onTap != null;
     return ListTile(
-      enabled: onTap != null,
-      iconColor: onTap == null ? Colors.white54 : Colors.white,
-      textColor: onTap == null ? Colors.white54 : Colors.white,
+      enabled: enabled,
+      iconColor: enabled ? Colors.white : Colors.white70,
+      textColor: enabled ? Colors.white : Colors.white70,
       leading: Icon(icon, size: 24),
       title: Text(title, style: const TextStyle(fontSize: 16)),
+      subtitle: subtitle == null
+          ? null
+          : Text(
+              subtitle,
+              style: const TextStyle(fontSize: 12, color: Colors.white70),
+            ),
       onTap: onTap,
     );
   }
 
-  Widget _buildBottomNav(bool isDark) {
-    return CurvedNavigationBar(
-      backgroundColor: Colors.transparent,
-      color: isDark ? const Color(0xFF1E1E1E) : Colors.black,
-      buttonBackgroundColor: Colors.blue,
-      height: 70,
-      index: selectedIndex,
-      items: _navItems,
-      animationDuration: const Duration(milliseconds: 300),
-      onTap: (index) {
-        setState(() {
-          selectedIndex = index;
-          if (index != 1) _showHumidity = false;
-        });
-      },
+  Widget _buildBottomNav() {
+    final c = context.prism;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border(top: BorderSide(color: c.border)),
+      ),
+      child: NavigationBar(
+        selectedIndex: selectedIndex,
+        destinations: _destinations,
+        onDestinationSelected: _selectTab,
+      ),
+    );
+  }
+}
+
+/// Keeps the Healthcare and Medicine & Vaccination tabs in one route/tab.
+class _HealthcareFlow extends StatefulWidget {
+  const _HealthcareFlow({
+    required this.startOnPigMeds,
+    this.showBackButton = true,
+  });
+
+  final bool startOnPigMeds;
+  final bool showBackButton;
+
+  @override
+  State<_HealthcareFlow> createState() => _HealthcareFlowState();
+}
+
+class _HealthcareFlowState extends State<_HealthcareFlow> {
+  late bool _showPigMeds;
+
+  @override
+  void initState() {
+    super.initState();
+    _showPigMeds = widget.startOnPigMeds;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_showPigMeds) {
+      return pig_meds(
+        showBackButton: widget.showBackButton,
+        onSwitchToStock: () => setState(() => _showPigMeds = false),
+      );
+    }
+    return MedicineStocksPage(
+      showBackButton: widget.showBackButton,
+      onSwitchToPigMeds: () => setState(() => _showPigMeds = true),
     );
   }
 }

@@ -4,7 +4,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:fl_chart/fl_chart.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:prism_app/core/theme/app_theme.dart';
+import 'package:prism_app/core/widgets/prism_ui.dart';
 import 'package:prism_app/core/widgets/snackbar.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:intl/intl.dart';
@@ -16,12 +18,14 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_database/firebase_database.dart';
 import 'package:prism_app/features/monitoring/data/sensor_database.dart';
+import 'package:prism_app/features/monitoring/domain/monitoring_thresholds.dart';
 import '../../../../core/services/ml_service.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:prism_app/features/monitoring/data/today_max_service.dart';
 import 'package:prism_app/features/sprinkler/data/sprinkler_repository.dart';
 import 'package:prism_app/features/sprinkler/domain/sprinkler_recommendation.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_confirmation.dart';
+import 'package:prism_app/features/sprinkler/presentation/sprinkler_control_card.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_controller.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_recommendation_card.dart';
 
@@ -82,10 +86,10 @@ class LiveSensorService {
         data?['waterValid'] == false ||
         waterLevel is! num ||
         !waterLevel.isFinite) {
-      return 'Cannot activate the sprinkler until the water level is available.';
+      return 'Water level is unavailable. Check the sensor connection and try again.';
     }
     if (waterLevel <= 15) {
-      return 'Water level is 15% or lower. Refill the tank before activating the sprinkler.';
+      return 'Water level is low (15% or less). Refill the tank before turning on the sprinkler.';
     }
     return null;
   }
@@ -136,13 +140,21 @@ class LiveSensorService {
     "Sensor Offline",
   );
 
+  /// True while the first sensor check after startup/account switch is still
+  /// in progress. Keeps the UI on "Connecting…" instead of flashing
+  /// "Sensor Offline" before the first poll has had a chance to finish.
+  static final ValueNotifier<bool> sensorConnecting = ValueNotifier<bool>(true);
+
   // Advice uses only fresh controller telemetry. The existing button notifier
   // also reflects requested commands and must not be used as confirmation.
-  static final recommendationTelemetry = ValueNotifier<SprinklerTelemetry?>(null);
+  static final recommendationTelemetry = ValueNotifier<SprinklerTelemetry?>(
+    null,
+  );
   static String? _recommendationUid;
 
   static SprinklerTelemetry? readRecommendationTelemetry() =>
-      !_paused && _recommendationUid == AccountCachePolicy.currentUid &&
+      !_paused &&
+          _recommendationUid == AccountCachePolicy.currentUid &&
           sensorStatus.value == 'Sensor Online'
       ? recommendationTelemetry.value
       : null;
@@ -151,6 +163,7 @@ class LiveSensorService {
   static void start() {
     if (_started) return;
     _started = true;
+    sensorConnecting.value = true;
 
     sensorStatus.addListener(
       () => debugPrint(
@@ -209,6 +222,12 @@ class LiveSensorService {
     if (!_started || _timer != null) return;
     _poll();
     _timer = Timer.periodic(const Duration(seconds: 10), (_) => _poll());
+  }
+
+  /// Manual pull-to-refresh: runs one poll now without changing the regular
+  /// polling timer or clearing the last known readings.
+  static Future<void> refreshNow() async {
+    await _poll();
   }
 
   /// Guards against overlapping polls — the LAN request (2s timeout) plus a
@@ -298,7 +317,9 @@ class LiveSensorService {
         _lastListenerEventAt != null &&
         DateTime.now().difference(_lastListenerEventAt!).inSeconds <=
             _listenerFreshSeconds) {
-      debugPrint('[LiveSensorService] Realtime Database listener fresh — skipping GET');
+      debugPrint(
+        '[LiveSensorService] Realtime Database listener fresh — skipping GET',
+      );
       return;
     }
 
@@ -338,6 +359,7 @@ class LiveSensorService {
         );
         final hasNet = await _hasRealInternet();
         connectionStatus.value = hasNet ? "Live" : "No Connection";
+        sensorConnecting.value = false;
         sensorStatus.value = "Sensor Offline";
         SensorMemory.lastConnectionStatus = connectionStatus.value;
         SensorMemory.lastSensorStatus = "Sensor Offline";
@@ -350,7 +372,9 @@ class LiveSensorService {
         );
       }
     } catch (e) {
-      debugPrint('[LiveSensorService] Realtime Database one-shot GET failed: $e');
+      debugPrint(
+        '[LiveSensorService] Realtime Database one-shot GET failed: $e',
+      );
     }
 
     if (_paused || user.uid != AccountCachePolicy.currentUid) return;
@@ -370,38 +394,43 @@ class LiveSensorService {
   static void _attachCloudFallbackIfNeeded() {
     if (_paused || !AccountCachePolicy.canUseCache) return;
     if (_liveSub != null) return;
-    debugPrint('[LiveSensorService] attaching Realtime Database fallback listener');
+    debugPrint(
+      '[LiveSensorService] attaching Realtime Database fallback listener',
+    );
     final uid = FirebaseAuth.instance.currentUser?.uid;
     _liveSub = _liveRef.onValue.listen(
-          (event) {
-            if (_paused || uid == null || FirebaseAuth.instance.currentUser?.uid != uid) return;
-            final value = event.snapshot.value;
-            if (value is! Map) return;
-            final data = Map<String, dynamic>.from(value);
-            final ageSeconds = _dataAgeSeconds(data);
-            if (ageSeconds == null ||
-                ageSeconds > _oneShotGetFreshnessLimitSeconds) {
-              debugPrint(
-                '[LiveSensorService] Realtime Database snapshot stale (age ${ageSeconds}s) — ignoring',
-              );
-              return;
-            }
-            debugPrint(
-              '[LiveSensorService] Realtime Database snapshot received (age ${ageSeconds}s)',
-            );
-            _lastListenerEventAt = DateTime.now();
-            _markOnline(data);
-          },
-          onError: (e) {
-            // The next poll can reattach a failed listener.
-            debugPrint('[LiveSensorService] Realtime Database listener error: $e');
-            _liveSub = null;
-          },
-          onDone: () {
-            debugPrint('[LiveSensorService] Realtime Database listener closed');
-            _liveSub = null;
-          },
+      (event) {
+        if (_paused ||
+            uid == null ||
+            FirebaseAuth.instance.currentUser?.uid != uid)
+          return;
+        final value = event.snapshot.value;
+        if (value is! Map) return;
+        final data = Map<String, dynamic>.from(value);
+        final ageSeconds = _dataAgeSeconds(data);
+        if (ageSeconds == null ||
+            ageSeconds > _oneShotGetFreshnessLimitSeconds) {
+          debugPrint(
+            '[LiveSensorService] Realtime Database snapshot stale (age ${ageSeconds}s) — ignoring',
+          );
+          return;
+        }
+        debugPrint(
+          '[LiveSensorService] Realtime Database snapshot received (age ${ageSeconds}s)',
         );
+        _lastListenerEventAt = DateTime.now();
+        _markOnline(data);
+      },
+      onError: (e) {
+        // The next poll can reattach a failed listener.
+        debugPrint('[LiveSensorService] Realtime Database listener error: $e');
+        _liveSub = null;
+      },
+      onDone: () {
+        debugPrint('[LiveSensorService] Realtime Database listener closed');
+        _liveSub = null;
+      },
+    );
   }
 
   /// Only call this once a reading is already known to be live: a LAN
@@ -413,7 +442,6 @@ class LiveSensorService {
     bool fromLan = false,
     bool forRecommendation = true,
   }) {
-
     // Any successful reading immediately resets failed attempts.
     _consecutiveFailures = 0;
 
@@ -426,6 +454,7 @@ class LiveSensorService {
 
     _lastUpdateReceivedAt = DateTime.now();
     connectionStatus.value = "Live";
+    sensorConnecting.value = false;
     sensorStatus.value = "Sensor Online";
     if (forRecommendation) {
       _recommendationUid = AccountCachePolicy.currentUid;
@@ -465,6 +494,7 @@ class LiveSensorService {
       return;
     }
 
+    sensorConnecting.value = false;
     sensorStatus.value = "Sensor Offline";
     SensorMemory.lastSensorStatus = "Sensor Offline";
 
@@ -553,6 +583,7 @@ class LiveSensorService {
     WidgetsBinding.instance.removeObserver(_lifecycle);
     _started = false;
     _paused = false;
+    sensorConnecting.value = true;
     _recommendationUid = null;
     recommendationTelemetry.value = null;
   }
@@ -584,7 +615,8 @@ class SprinklerMemory {
             if (activatedAt != null) 'date': date,
             'duration': duration,
             'status': status,
-            if (activatedAt != null) 'lastStartedAt': Timestamp.fromDate(activatedAt!),
+            if (activatedAt != null)
+              'lastStartedAt': Timestamp.fromDate(activatedAt!),
             'activatedAt': activatedAt != null
                 ? Timestamp.fromDate(activatedAt!)
                 : null,
@@ -887,9 +919,22 @@ class SensorMemory {
 }
 
 class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key, this.sprinklerController});
+  const DashboardScreen({
+    super.key,
+    this.sprinklerController,
+    this.onOpenMonitoring,
+    this.onOpenHumidityMonitoring,
+  });
 
   final SprinklerController? sprinklerController;
+
+  /// Opens the Monitoring tab. Wired by [AppNav] so key reading cards on the
+  /// Dashboard can take the user straight to their details.
+  final VoidCallback? onOpenMonitoring;
+
+  /// Opens the Humidity view inside Monitoring. Falls back to
+  /// [onOpenMonitoring] when not provided.
+  final VoidCallback? onOpenHumidityMonitoring;
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -1033,9 +1078,9 @@ class ThermalMapPainter extends CustomPainter {
   }
 }
 
-class _DashboardScreenState extends State<DashboardScreen>
-    with SingleTickerProviderStateMixin {
+class _DashboardScreenState extends State<DashboardScreen> {
   bool _isLoading = true;
+  DateTime? _lastUpdated;
 
   late String _vaxMedName;
   late String _vaxDateLabel;
@@ -1053,11 +1098,11 @@ class _DashboardScreenState extends State<DashboardScreen>
   double _humidityMaxToday = 0;
   double _airTempMaxToday = 0;
   double _humidityLive = 0;
+  double _airTempLive = 0;
 
   // AMG8833 thermal heatmap — 64 pixels (8x8)
   List<double> _thermalPixels = List.filled(64, 0.0);
 
-  String _sprinklerStatus = "OFF";
   String _lastActivated = "--";
   String _date = "--";
   DateTime? _lastActivationAt;
@@ -1076,7 +1121,8 @@ class _DashboardScreenState extends State<DashboardScreen>
 
   DateTime? _sprinklerActivatedAt;
   Timer? _durationTimer;
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _sprinklerStateSubscription;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
+  _sprinklerStateSubscription;
   bool _sprinklerMemoryLoaded = false;
   bool _sprinklerJustToggled = false;
   // ignore: unused_field, prefer_final_fields
@@ -1086,11 +1132,6 @@ class _DashboardScreenState extends State<DashboardScreen>
   // ignore: unused_field
   DateTime? _lastMlRun;
   late bool _localIsActivated;
-
-  bool _showingTemperature = false;
-  late final AnimationController _fadeController;
-  late final Animation<double> _fadeAnimation;
-  Timer? _toggleTimer;
 
   @override
   void initState() {
@@ -1110,16 +1151,6 @@ class _DashboardScreenState extends State<DashboardScreen>
     _humidityMaxToday = humidityMaxTodayNotifier.value;
     _airTempMaxToday = airTempMaxTodayNotifier.value;
 
-    _fadeController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 300),
-      value: 1.0,
-    );
-    _fadeAnimation = CurvedAnimation(
-      parent: _fadeController,
-      curve: Curves.easeInOut,
-    );
-
     context.read<ProfileCubit>().loadUserData();
 
     sprinklerNotifier.addListener(_onSprinklerNotifierChanged);
@@ -1131,24 +1162,33 @@ class _DashboardScreenState extends State<DashboardScreen>
     LiveSensorService.latestData.addListener(_onLiveDataChanged);
     LiveSensorService.connectionStatus.addListener(_onConnectionStatusChanged);
     LiveSensorService.sensorStatus.addListener(_onSensorStatusChanged);
+    LiveSensorService.sensorConnecting.addListener(_onSensorStatusChanged);
 
     _sprinklerStateSubscription = FirebaseFirestore.instance
         .doc('sprinkler_state/latest')
         .snapshotsForAccount()
-        .listen(_onSharedSprinklerState, onError: (Object error) {
-          debugPrint('Error watching sprinkler state: $error');
-        });
+        .listen(
+          _onSharedSprinklerState,
+          onError: (Object error) {
+            debugPrint('Error watching sprinkler state: $error');
+          },
+        );
     _initializeData();
   }
 
-  void _onSharedSprinklerState(DocumentSnapshot<Map<String, dynamic>> snapshot) {
+  void _onSharedSprinklerState(
+    DocumentSnapshot<Map<String, dynamic>> snapshot,
+  ) {
     final data = snapshot.data();
     if (!mounted || data == null) return;
     final activeAt = (data['activatedAt'] as Timestamp?)?.toDate();
-    final startedAt = activeAt ?? (data['lastStartedAt'] as Timestamp?)?.toDate();
+    final startedAt =
+        activeAt ?? (data['lastStartedAt'] as Timestamp?)?.toDate();
     final previous = _lastActivationAt;
-    if (startedAt != null && previous != null &&
-        startedAt.millisecondsSinceEpoch ~/ 1000 < previous.millisecondsSinceEpoch ~/ 1000) {
+    if (startedAt != null &&
+        previous != null &&
+        startedAt.millisecondsSinceEpoch ~/ 1000 <
+            previous.millisecondsSinceEpoch ~/ 1000) {
       return;
     }
     setState(() {
@@ -1157,10 +1197,6 @@ class _DashboardScreenState extends State<DashboardScreen>
       _lastActivated = data['lastActivated'] as String? ?? _lastActivated;
       _date = data['date'] as String? ?? _date;
       _duration = data['duration'] as String? ?? _duration;
-      // Keep command controls driven by the live relay and its notifier.
-      if (LiveSensorService.latestData.value == null) {
-        _sprinklerStatus = data['status'] as String? ?? _sprinklerStatus;
-      }
       if (activeAt != null && data['status'] == 'ON') {
         if (_sprinklerActivatedAt != activeAt) _startDurationTimer(activeAt);
       } else {
@@ -1173,9 +1209,7 @@ class _DashboardScreenState extends State<DashboardScreen>
   void dispose() {
     _sprinklerStateSubscription?.cancel();
     _durationTimer?.cancel();
-    _toggleTimer?.cancel();
     _hourlyRefreshTimer?.cancel();
-    _fadeController.dispose();
     sprinklerNotifier.removeListener(_onSprinklerNotifierChanged);
     tempMaxTodayNotifier.removeListener(_onTempMaxNotifierChanged);
     humidityMaxTodayNotifier.removeListener(_onHumidityMaxNotifierChanged);
@@ -1185,6 +1219,7 @@ class _DashboardScreenState extends State<DashboardScreen>
       _onConnectionStatusChanged,
     );
     LiveSensorService.sensorStatus.removeListener(_onSensorStatusChanged);
+    LiveSensorService.sensorConnecting.removeListener(_onSensorStatusChanged);
     // NOTE: we do NOT call LiveSensorService.stop() here — Temperature and
     // Humidity screens may still be alive and depend on it continuing to run.
     super.dispose();
@@ -1211,7 +1246,7 @@ class _DashboardScreenState extends State<DashboardScreen>
 
     debugPrint(
       '[Dashboard] new reading -> hum=${data['ambientHumidity']} | '
-      'pig=${data['pigBodyTemp']} | room=${data['ambientTemp']} | water=${data['waterPct']}% '
+      'pig=${data['pigBodyTemp']} | air=${data['ambientTemp']} | water=${data['waterPct']}% '
       '(${data['waterStatus']}) | sprinkler=${data['sprinkler']}',
     );
 
@@ -1266,6 +1301,7 @@ class _DashboardScreenState extends State<DashboardScreen>
           ? (data['ambientTemp'] as num?)?.toDouble()
           : null;
       if (newAirTemp != null && newAirTemp > 0 && newAirTemp <= 80) {
+        _airTempLive = newAirTemp;
         SensorMemory.resetIfNewDay();
         if (newAirTemp > SensorMemory.lastAirTempMaxToday) {
           SensorMemory.setAirTempMaxToday(newAirTemp);
@@ -1278,7 +1314,6 @@ class _DashboardScreenState extends State<DashboardScreen>
 
       if (!_sprinklerJustToggled) {
         _localIsActivated = sprinklerNotifier.value;
-        _sprinklerStatus = _localIsActivated ? "ON" : "OFF";
       }
 
       final activationEpoch = data['lastSprinklerActivationEpoch'];
@@ -1324,6 +1359,7 @@ class _DashboardScreenState extends State<DashboardScreen>
             .toList();
       }
 
+      _lastUpdated = DateTime.now();
       _isLoading = false;
     });
 
@@ -1354,7 +1390,6 @@ class _DashboardScreenState extends State<DashboardScreen>
     if (_localIsActivated != newVal) {
       setState(() {
         _localIsActivated = newVal;
-        _sprinklerStatus = newVal ? "ON" : "OFF";
         if (!newVal && _sprinklerActivatedAt != null) {
           _stopDurationTimer(keepDuration: true);
           // Observing another device's relay change must not overwrite its run.
@@ -1366,7 +1401,7 @@ class _DashboardScreenState extends State<DashboardScreen>
     if (remote && newVal && _sprinklerActivatedAt == null) {
       final now = DateTime.now();
       final timeStr = DateFormat('h:mm a').format(now); // e.g. 6:00 PM
-      final dateStr = DateFormat('MMM dd').format(now);
+      final dateStr = DateFormat('MMM d, yyyy').format(now);
 
       setState(() {
         _lastActivated = timeStr;
@@ -1462,23 +1497,7 @@ class _DashboardScreenState extends State<DashboardScreen>
     // which counts each sensor_readings_seconds reading once for all phones.
     TodayMaxService.start();
 
-    _toggleTimer?.cancel();
-    _toggleTimer = Timer.periodic(
-      const Duration(seconds: 4),
-      (_) => _crossfadeToggle(),
-    );
-
     // Temperature sensor disabled — no graph to refresh hourly.
-  }
-
-  // ── Crossfade temp/humidity display ─────────
-
-  Future<void> _crossfadeToggle() async {
-    if (!mounted) return;
-    await _fadeController.reverse();
-    if (!mounted) return;
-    setState(() => _showingTemperature = !_showingTemperature);
-    await _fadeController.forward();
   }
 
   Future<void> _loadNextVaccineSchedule() async {
@@ -1521,8 +1540,9 @@ class _DashboardScreenState extends State<DashboardScreen>
       // "--" when nothing is upcoming, so a passed date (or a previous
       // account's schedule) never lingers on the card.
       final name = bestName ?? '--';
-      final label =
-          bestDate != null ? DateFormat('MMM dd').format(bestDate) : '--';
+      final label = bestDate != null
+          ? DateFormat('MMM d, yyyy').format(bestDate)
+          : '--';
       VaxScheduleMemory.medName = name;
       VaxScheduleMemory.dateLabel = label;
       VaxScheduleMemory.loaded = true;
@@ -1570,8 +1590,10 @@ class _DashboardScreenState extends State<DashboardScreen>
           if (isOk)
             switch (_mlCondition) {
               'Good' => 'The forecast indicates stable surface temperatures.',
-              'Needs Attention' => 'Surface temperatures may rise. Check ventilation, water, and shade.',
-              'High Risk' => 'Surface temperatures may rise significantly. Check your pig for signs of distress.',
+              'Needs Attention' =>
+                'Surface temperatures may rise. Check ventilation, water, and shade.',
+              'High Risk' =>
+                'Surface temperatures may rise significantly. Check your pig for signs of distress.',
               _ => 'Use current readings to guide monitoring.',
             }
           else
@@ -1627,52 +1649,20 @@ class _DashboardScreenState extends State<DashboardScreen>
   Future<void> _confirmSprinkler() async {
     if (_isSprinklerLoading || _isSprinklerDialogOpen) return;
     _isSprinklerDialogOpen = true;
-
-    final isOn = _localIsActivated;
-    if (LiveSensorService.sensorStatus.value != "Sensor Online" && !isOn) {
-      await showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
-          title: const Row(
-            children: [
-              Icon(Icons.sensors_off, color: Color.fromARGB(255, 85, 21, 17), size: 20),
-              SizedBox(width: 8),
-              Text('Sensor Offline'),
-            ],
-          ),
-          content: const Text(
-            'Cannot activate the sprinkler while the sensor is offline. Please ensure the sensor is online and try again.',
-          ),
-          actions: [
-            ElevatedButton(
-              onPressed: () => Navigator.pop(ctx),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.red,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              child: const Text('OK', style: TextStyle(color: Colors.white)),
-            ),
-          ],
-        ),
+    final isOn = sprinklerNotifier.value;
+    try {
+      await handleManualSprinklerAction(
+        context,
+        isOn: isOn,
+        sensorOnline: LiveSensorService.sensorStatus.value == 'Sensor Online',
+        dryingElapsed: widget.sprinklerController?.activeDryingElapsed,
+        activationError: LiveSensorService.manualSprinklerActivationError,
+        isStillCurrent: () => mounted && sprinklerNotifier.value == isOn,
+        onToggle: _toggleSprinkler,
       );
+    } finally {
       _isSprinklerDialogOpen = false;
-      return;
     }
-
-    final confirmed = await confirmManualSprinklerChange(
-      context,
-      turnOn: !isOn,
-      dryingElapsed: widget.sprinklerController?.activeDryingElapsed,
-    );
-
-    _isSprinklerDialogOpen = false;
-    if (!mounted || !confirmed || _localIsActivated != isOn) return;
-    await _toggleSprinkler(!isOn);
   }
 
   Future<void> _toggleSprinkler(bool turnOn) async {
@@ -1745,7 +1735,6 @@ class _DashboardScreenState extends State<DashboardScreen>
         _sprinklerJustToggled = true;
 
         setState(() {
-          _sprinklerStatus = "ON";
           _lastActivated = timeStr;
           _date = dateStr;
           _duration = '0s';
@@ -1768,10 +1757,18 @@ class _DashboardScreenState extends State<DashboardScreen>
         _sprinklerJustToggled = true;
 
         setState(() {
-          _sprinklerStatus = "OFF";
           _isSprinklerLoading = false;
           _duration = finalDuration;
         });
+      }
+
+      if (mounted) {
+        CustomSnackbar.show(
+          context: context,
+          message: turnOn
+              ? SprinklerMessages.starting
+              : SprinklerMessages.stopping,
+        );
       }
 
       // Give the ESP32 time to apply the command. sprinklerToggledAt (25 s)
@@ -1783,12 +1780,13 @@ class _DashboardScreenState extends State<DashboardScreen>
         setState(() => _sprinklerJustToggled = false);
       }
     } catch (e) {
+      debugPrint('[Sprinkler] command failed: $e');
       if (mounted) {
         setState(() => _isSprinklerLoading = false);
         CustomSnackbar.show(
           context: context,
           isError: true,
-          message: "Failed to send sprinkler command: $e",
+          message: SprinklerMessages.commandFailed,
         );
       }
     }
@@ -1797,36 +1795,36 @@ class _DashboardScreenState extends State<DashboardScreen>
   // ── Decoration helper ────────────────────────
 
   BoxDecoration _bentoDecoration(bool isDark, {Color? accentColor}) {
+    final palette = isDark ? PrismColors.dark : PrismColors.light;
     return BoxDecoration(
-      color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+      color: palette.surface,
       borderRadius: BorderRadius.circular(20),
       border: Border.all(
-        color:
-            accentColor?.withValues(alpha: 0.25) ??
-            (isDark
-                ? Colors.white.withValues(alpha: 0.07)
-                : Colors.black.withValues(alpha: 0.06)),
+        color: accentColor?.withValues(alpha: 0.28) ?? palette.border,
         width: 1.2,
       ),
       boxShadow: [
         BoxShadow(
-          color:
-              accentColor?.withValues(alpha: 0.10) ??
-              (isDark
-                  ? Colors.black.withValues(alpha: 0.4)
-                  : Colors.black.withValues(alpha: 0.08)),
-          blurRadius: 16,
-          offset: const Offset(0, 6),
-        ),
-        BoxShadow(
-          color: isDark
-              ? Colors.white.withValues(alpha: 0.03)
-              : Colors.white.withValues(alpha: 0.9),
-          blurRadius: 1,
-          offset: const Offset(0, -1),
+          color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.05),
+          blurRadius: 14,
+          offset: const Offset(0, 5),
         ),
       ],
     );
+  }
+
+  Future<void> _refreshDashboard() async {
+    await SensorMemory.load();
+    if (!mounted) return;
+    if (LiveSensorService.latestData.value != null) {
+      _onLiveDataChanged();
+    }
+    await LiveSensorService.refreshNow();
+    if (!mounted) return;
+    await Future.wait([
+      _loadNextVaccineSchedule(),
+      if (!_mlLoading) _fetchMLInsights(),
+    ]);
   }
 
   // ── Build ────────────────────────────────────
@@ -1834,291 +1832,321 @@ class _DashboardScreenState extends State<DashboardScreen>
   @override
   Widget build(BuildContext context) {
     final isDarkMode = Theme.of(context).brightness == Brightness.dark;
-    // Show ML card only when we have a result (loading or done with real data)
-    // ignore: unused_local_variable
-    final showMlCard = _mlLoading || _mlCondition.isNotEmpty;
-
-    return Padding(
-      padding: const EdgeInsets.only(top: 16, left: 16, right: 16),
+    return RefreshIndicator(
+      onRefresh: _refreshDashboard,
       child: SingleChildScrollView(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const AppTopBar(),
-            const SizedBox(height: 16),
-            _buildHeader(isDarkMode),
-            const SizedBox(height: 16),
-            _buildWeatherCard(isDarkMode),
-            const SizedBox(height: 16),
-            _buildThermalHeatmap(isDarkMode),
-            const SizedBox(height: 16),
-            if (widget.sprinklerController case final controller?) ...[
-              SprinklerRecommendationCard(
-                controller: controller,
-                decorationFor: (color) => _bentoDecoration(isDarkMode, accentColor: color),
+        physics: const AlwaysScrollableScrollPhysics(),
+        child: Padding(
+          padding: PrismSpacing.pagePadding,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(
+                maxWidth: PrismSpacing.maxContentWidth,
               ),
-              const SizedBox(height: 16),
-            ],
-            _buildQuickStatsRow(isDarkMode),
-            const SizedBox(height: 16),
-            _buildBottomStatsRow(isDarkMode),
-            const SizedBox(height: 16),
-            _buildRecommendationCard(isDarkMode),
-            const SizedBox(height: 16),
-          ],
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const AppTopBar(title: 'Home'),
+                  const SizedBox(height: 12),
+                  _buildHeader(isDarkMode),
+                  const SizedBox(height: 12),
+                  _buildStatusBanner(),
+                  const SizedBox(height: 20),
+                  const PrismSectionHeader(
+                    title: 'Live readings',
+                    subtitle: 'Current conditions from the farm sensors',
+                  ),
+                  const SizedBox(height: 12),
+                  _buildReadingsRow(),
+                  const SizedBox(height: 16),
+                  if (widget.sprinklerController case final controller?) ...[
+                    SprinklerRecommendationCard(
+                      controller: controller,
+                      decorationFor: (color) =>
+                          _bentoDecoration(isDarkMode, accentColor: color),
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+                  const PrismSectionHeader(
+                    title: 'Today at a glance',
+                    subtitle:
+                        'Highest readings, sprinkler, vaccination and water level',
+                  ),
+                  const SizedBox(height: 12),
+                  _buildQuickStatsRow(isDarkMode),
+                  const SizedBox(height: 12),
+                  _buildBottomStatsRow(isDarkMode),
+                  const SizedBox(height: 20),
+                  _buildThermalHeatmap(isDarkMode),
+                  const SizedBox(height: 20),
+                  _buildRecommendationCard(isDarkMode),
+                  const SizedBox(height: 16),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
   }
 
   Widget _buildHeader(bool isDark) {
-    final connStatus = LiveSensorService.connectionStatus.value;
-    final sensStatus = LiveSensorService.sensorStatus.value;
-    final isLive = connStatus == "Live";
-    final isNoInternet = connStatus == "No Connection";
-    final sensorOnline = sensStatus == "Sensor Online";
-    final sensorColor = sensorOnline ? Colors.green : Colors.red;
-    // When there's no internet at all, the ESP32 might be perfectly fine —
-    // we simply have no way to check it. Saying "Sensor Offline" in that
-    // case wrongly implies the device itself is broken. Show the same
-    // "No Internet" reason on both pills instead of two conflicting
-    // messages.
-    final sensorLabel = isNoInternet
-        ? "No Internet"
-        : (sensorOnline ? "Sensor Online" : "Sensor Offline");
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    final c = context.prism;
+    return Row(
       children: [
-        Row(
-          children: [
-            CircleAvatar(
-              radius: 24,
-              backgroundColor: Colors.transparent,
-              child: Icon(
-                Symbols.account_circle,
-                size: 50,
-                color: isDark ? Colors.white : Colors.black,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const CustomText(
-                    type: TextType.username,
-                    prefix: 'Hello, ',
-                    suffix: '👋',
-                    fontSize: 20,
-                  ),
-                  Text(
-                    "Here's what's happening in your farm.",
-                    style: TextStyle(
-                      fontSize: 14,
-                      color: isDark ? Colors.white60 : Colors.grey,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
+        CircleAvatar(
+          radius: 24,
+          backgroundColor: c.surfaceAlt,
+          child: Icon(Symbols.account_circle, size: 44, color: c.textSecondary),
         ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            _statusPill(
-              isLive ? Icons.wifi : Icons.wifi_off,
-              connStatus,
-              isLive ? Colors.green : Colors.red,
-            ),
-            const SizedBox(width: 8),
-            _statusPill(
-              sensorOnline ? Icons.sensors : Icons.sensors_off,
-              sensorLabel,
-              sensorColor,
-            ),
-          ],
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const CustomText(
+                type: TextType.username,
+                prefix: 'Hello, ',
+                suffix: ' 👋',
+                fontSize: 22,
+              ),
+              const SizedBox(height: 2),
+              Text(
+                "Here's what's happening in your farm.",
+                style: PrismText.bodySmall.copyWith(color: c.textSecondary),
+              ),
+            ],
+          ),
         ),
       ],
     );
   }
 
-  Widget _statusPill(IconData icon, String label, Color color) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: color, width: 1),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 12, color: color),
-          const SizedBox(width: 4),
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-              color: color,
-            ),
-          ),
-        ],
-      ),
+  bool get _isSensorConnecting =>
+      LiveSensorService.sensorConnecting.value &&
+      LiveSensorService.sensorStatus.value != 'Sensor Online' &&
+      LiveSensorService.connectionStatus.value != 'No Connection';
+
+  Widget _buildStatusBanner() {
+    final connStatus = LiveSensorService.connectionStatus.value;
+    final sensStatus = LiveSensorService.sensorStatus.value;
+    final isLive = connStatus == "Live";
+    final isNoInternet = connStatus == "No Connection";
+    final sensorOnline = sensStatus == "Sensor Online";
+    final sensorConnecting = _isSensorConnecting;
+
+    final StatusTone tone;
+    final IconData icon;
+    final String title;
+    final String message;
+    if (isNoInternet) {
+      tone = StatusTone.warning;
+      icon = Icons.wifi_off;
+      title = 'No internet connection';
+      message = 'Readings are paused until the phone is back online.';
+    } else if (isLive && sensorOnline) {
+      tone = StatusTone.success;
+      icon = Icons.sensors;
+      title = 'All sensors online';
+      message = 'Live readings are coming in from the farm.';
+    } else if (sensorConnecting || sensorOnline) {
+      tone = StatusTone.info;
+      icon = Icons.sync;
+      title = 'Connecting to sensors…';
+      message = sensorConnecting
+          ? 'Getting the first readings. This usually takes a few seconds.'
+          : 'This usually takes a few seconds.';
+    } else {
+      tone = StatusTone.danger;
+      icon = Icons.sensors_off;
+      title = 'Sensor offline';
+      message = 'Check the device power and Wi-Fi connection.';
+    }
+
+    return PrismStatusBanner(
+      tone: tone,
+      icon: icon,
+      title: title,
+      message: message,
+      updatedAt: _lastUpdated,
     );
   }
 
-  Widget _buildWeatherCard(bool isDark) {
-    final showTemp = _showingTemperature;
+  Widget _buildReadingsRow() {
+    final c = context.prism;
+    final sensStatus = LiveSensorService.sensorStatus.value;
+    final connStatus = LiveSensorService.connectionStatus.value;
+    final isConnecting = _isSensorConnecting;
+    final isOffline =
+        !isConnecting &&
+        (sensStatus == "Sensor Offline" || connStatus == "No Connection");
+    final canShowReading = !isOffline && !isConnecting;
+    final unavailableLabel = isConnecting
+        ? 'Checking'
+        : (isOffline ? 'Offline' : 'No reading');
+    final unavailableTone = isConnecting
+        ? StatusTone.info
+        : (isOffline ? StatusTone.danger : StatusTone.neutral);
+
     final displayTemp = _tempMax > 0 ? _tempMax : _lastKnownTemp;
     final displayHumidity = _humidityLive > 0
         ? _humidityLive
         : _lastKnownHumidity;
-    final sensStatus = LiveSensorService.sensorStatus.value;
-    final connStatus = LiveSensorService.connectionStatus.value;
-    final isOffline =
-        sensStatus == "Sensor Offline" || connStatus == "No Connection";
+    final tempReady = canShowReading && displayTemp > 0;
+    final humReady = canShowReading && displayHumidity > 0;
+    final airReady = canShowReading && _airTempLive > 0;
+    final tempSeverity = monitoringSeverityFor(
+      displayTemp > 0 ? displayTemp : MonitoringThresholds.pigTempHigh,
+      low: MonitoringThresholds.pigTempLow,
+      high: MonitoringThresholds.pigTempHigh,
+      elevatedMargin: 1.0,
+      criticalMargin: 2.0,
+    );
+    final humSeverity = monitoringSeverityFor(
+      displayHumidity,
+      low: MonitoringThresholds.humidityLow,
+      high: MonitoringThresholds.humidityHigh,
+      elevatedMargin: 5,
+      criticalMargin: 10,
+    );
+    final airSeverity = monitoringSeverityFor(
+      _airTempLive,
+      low: MonitoringThresholds.airTempLow,
+      high: MonitoringThresholds.airTempHigh,
+      elevatedMargin: 3,
+      criticalMargin: 6,
+    );
+    StatusTone toneForSeverity(MonitoringSeverity severity) =>
+        switch (severity) {
+          MonitoringSeverity.normal => StatusTone.success,
+          MonitoringSeverity.low => StatusTone.info,
+          MonitoringSeverity.elevated => StatusTone.warning,
+          MonitoringSeverity.critical => StatusTone.danger,
+        };
 
-    final value = _isLoading
-        ? "--"
-        : isOffline
-        ? "--"
-        : showTemp
-        ? (displayTemp > 0 ? "${displayTemp.toStringAsFixed(1)}°" : "--")
-        : (displayHumidity > 0
-              ? "${displayHumidity.toStringAsFixed(1)}%"
-              : "--");
+    final tempTone = tempReady
+        ? toneForSeverity(tempSeverity)
+        : unavailableTone;
+    final tempCardStatus = _isLoading
+        ? null
+        : (tempReady
+              ? monitoringSeverityLabel(tempSeverity)
+              : unavailableLabel);
+    final tempText = tempReady ? displayTemp.toStringAsFixed(1) : '--';
+    final now = DateTime.now();
+    final dateLabel = DateFormat('MMM d, yyyy').format(now);
+    final openHumidity =
+        widget.onOpenHumidityMonitoring ?? widget.onOpenMonitoring;
+    // Width weights follow the label capacity so the longer air-temperature
+    // label gets a little more room while both cards stay the same height.
+    final humFlex = 'Air Humidity – DHT22'.length;
+    final airFlex = 'Air Temperature – DHT22'.length;
 
-    final icon = showTemp
-        ? Icons.thermostat_outlined
-        : Icons.water_drop_outlined;
-    final iconColor = showTemp ? Colors.orange : Colors.blue;
-
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: _bentoDecoration(isDark),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                FadeTransition(
-                  opacity: _fadeAnimation,
-                  child: Row(
-                    children: [
-                      Icon(icon, size: 14, color: iconColor),
-                      const SizedBox(width: 4),
-                      Text(
-                        showTemp ? "Pig Body Temperature" : "Ambient Humidity",
-                        style: TextStyle(
-                          color: isDark ? Colors.white60 : Colors.grey,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                  ),
+    // All three live readings share the same card design. The primary pig
+    // card keeps the established button position: date above the sprinkler
+    // action on the right, with the reading and status on the left.
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SensorReadingCard(
+          label: 'Pig Surface Temperature – AMG8833',
+          value: '$tempText°C',
+          icon: Icons.thermostat_outlined,
+          accent: c.pigTemp,
+          statusLabel: tempCardStatus,
+          statusTone: tempTone,
+          loading: _isLoading,
+          muted: !tempReady,
+          onTap: widget.onOpenMonitoring,
+          trailing: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Text(
+                dateLabel,
+                textAlign: TextAlign.right,
+                style: TextStyle(
+                  color: c.textSecondary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
                 ),
-                const SizedBox(height: 4),
-                _isLoading
-                    ? const SizedBox(
-                        height: 40,
-                        width: 40,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : FadeTransition(
-                        opacity: _fadeAnimation,
-                        child: AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 300),
-                          transitionBuilder: (child, animation) =>
-                              SlideTransition(
-                                position: Tween<Offset>(
-                                  begin: const Offset(0, 0.2),
-                                  end: Offset.zero,
-                                ).animate(animation),
-                                child: FadeTransition(
-                                  opacity: animation,
-                                  child: child,
-                                ),
-                              ),
-                          child: Text(
-                            value,
-                            key: ValueKey(value),
-                            style: TextStyle(
-                              fontSize: 36,
-                              fontWeight: FontWeight.bold,
-                              color: isDark ? Colors.white : Colors.black,
-                            ),
-                          ),
-                        ),
-                      ),
-                const SizedBox(height: 6),
-                Row(
-                  children: [
-                    _buildDot(isActive: showTemp, color: Colors.orange),
-                    const SizedBox(width: 4),
-                    _buildDot(isActive: !showTemp, color: Colors.blue),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          GestureDetector(
-            onTap: _isSprinklerLoading ? null : _confirmSprinkler,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 200),
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-              decoration: BoxDecoration(
-                color: _isSprinklerLoading
-                    ? Colors.grey.shade400
-                    : _localIsActivated
-                    ? Colors.green
-                    : const Color(0xFFD32F2F),
-                borderRadius: BorderRadius.circular(10),
               ),
-              child: _isSprinklerLoading
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
-                      ),
-                    )
-                  : Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          _localIsActivated ? Icons.check_circle : Icons.shower,
-                          color: Colors.white,
-                          size: 18,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          _localIsActivated ? 'Active' : 'Activate',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 14,
-                          ),
-                        ),
-                      ],
-                    ),
-            ),
+              const SizedBox(height: 10),
+              SprinklerInlineControl(
+                controller: widget.sprinklerController,
+                desiredState: sprinklerNotifier,
+                loading: _isSprinklerLoading,
+                activatedAt: _sprinklerActivatedAt,
+                onPressed: _confirmSprinkler,
+              ),
+            ],
           ),
-        ],
-      ),
+        ),
+        const SizedBox(height: 12),
+        IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                flex: humFlex,
+                child: SensorReadingCard(
+                  label: 'Air Humidity – DHT22',
+                  value: humReady
+                      ? '${displayHumidity.toStringAsFixed(1)}%'
+                      : '--',
+                  icon: Icons.water_drop_outlined,
+                  accent: c.humidity,
+                  statusLabel: _isLoading
+                      ? null
+                      : (humReady
+                            ? monitoringSeverityLabel(humSeverity)
+                            : unavailableLabel),
+                  statusTone: humReady
+                      ? toneForSeverity(humSeverity)
+                      : unavailableTone,
+                  loading: _isLoading,
+                  muted: !humReady,
+                  onTap: openHumidity,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                flex: airFlex,
+                child: SensorReadingCard(
+                  label: 'Air Temperature – DHT22',
+                  value: airReady
+                      ? '${_airTempLive.toStringAsFixed(1)}°C'
+                      : '--',
+                  icon: Icons.air,
+                  accent: c.airTemp,
+                  statusLabel: _isLoading
+                      ? null
+                      : (airReady
+                            ? monitoringSeverityLabel(airSeverity)
+                            : unavailableLabel),
+                  statusTone: airReady
+                      ? toneForSeverity(airSeverity)
+                      : unavailableTone,
+                  loading: _isLoading,
+                  muted: !airReady,
+                  onTap: openHumidity,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
   //THERMAL HEATMAP LOCATION
   Widget _buildThermalHeatmap(bool isDark) {
+    final c = context.prism;
+    final isConnecting = _isSensorConnecting;
     final sensorOffline =
-        LiveSensorService.sensorStatus.value == "Sensor Offline" ||
-        LiveSensorService.connectionStatus.value == "No Connection";
+        !isConnecting &&
+        (LiveSensorService.sensorStatus.value == "Sensor Offline" ||
+            LiveSensorService.connectionStatus.value == "No Connection");
 
     final validPixels = _thermalPixels
         .where((t) => t.isFinite && t > 0 && t < 80)
@@ -2133,86 +2161,75 @@ class _DashboardScreenState extends State<DashboardScreen>
     final maxTemp = hasThermalData
         ? validPixels.reduce((a, b) => a > b ? a : b)
         : 0.0;
-    final skinTemp = _tempMax > 0 ? _tempMax : _lastKnownTemp;
+    final maxTone = switch (monitoringSeverityFor(
+      maxTemp,
+      low: MonitoringThresholds.pigTempLow,
+      high: MonitoringThresholds.pigTempHigh,
+      elevatedMargin: 1.0,
+      criticalMargin: 2.0,
+    )) {
+      MonitoringSeverity.normal => StatusTone.success,
+      MonitoringSeverity.low => StatusTone.info,
+      MonitoringSeverity.elevated => StatusTone.warning,
+      MonitoringSeverity.critical => StatusTone.danger,
+    };
 
-    return Container(
+    return PrismCard(
       padding: const EdgeInsets.all(16),
-      decoration: _bentoDecoration(isDark, accentColor: Colors.red),
+      accent: c.pigTemp,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // ============================================================
-          // HEADER
-          // ============================================================
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Container(
-                padding: const EdgeInsets.all(8),
+                padding: const EdgeInsets.all(7),
                 decoration: BoxDecoration(
-                  color: Colors.red.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
+                  color: c.pigTemp.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(9),
                 ),
-                child: const Icon(
-                  Icons.thermostat,
-                  size: 20,
-                  color: Colors.red,
-                ),
+                child: Icon(Icons.thermostat, size: 18, color: c.pigTemp),
               ),
-
               const SizedBox(width: 10),
-
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      "Thermal Heatmap",
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.bold,
-                        color: isDark ? Colors.white : Colors.black,
-                      ),
+                      "Thermal heatmap",
+                      style: PrismText.cardTitle.copyWith(color: c.textPrimary),
                     ),
-
                     const SizedBox(height: 2),
-
                     Text(
-                      "AMG8833 • Smooth thermal visualization",
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: isDark ? Colors.white60 : Colors.grey,
+                      "AMG8833 surface temperature view",
+                      style: PrismText.bodySmall.copyWith(
+                        color: c.textSecondary,
                       ),
                     ),
                   ],
                 ),
               ),
-
-              if (hasThermalData && !sensorOffline)
-                Text(
-                  "MAX ${skinTemp.toStringAsFixed(1)}°C",
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.red,
-                  ),
+              if (hasThermalData && !sensorOffline && !isConnecting) ...[
+                const SizedBox(width: 8),
+                StatusPill(
+                  label: "Max ${maxTemp.toStringAsFixed(1)}°C",
+                  tone: maxTone,
+                  dense: true,
                 ),
+              ],
             ],
           ),
-
           const SizedBox(height: 14),
-
-          // ============================================================
-          // THERMAL MAP
-          // ============================================================
-          if (sensorOffline || !hasThermalData)
+          if (sensorOffline || isConnecting || !hasThermalData)
             Container(
-              height: 260,
+              height: 220,
+              width: double.infinity,
               alignment: Alignment.center,
               decoration: BoxDecoration(
-                color: isDark
-                    ? Colors.white.withValues(alpha: 0.04)
-                    : Colors.black.withValues(alpha: 0.03),
-                borderRadius: BorderRadius.circular(12),
+                color: c.surfaceAlt,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: c.border),
               ),
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -2220,70 +2237,62 @@ class _DashboardScreenState extends State<DashboardScreen>
                   Icon(
                     sensorOffline ? Icons.cloud_off : Icons.thermostat_outlined,
                     size: 34,
-                    color: isDark ? Colors.white38 : Colors.grey,
+                    color: c.textMuted,
                   ),
-
                   const SizedBox(height: 8),
-
                   Text(
                     sensorOffline
-                        ? "Sensor Offline"
+                        ? "Sensor offline"
+                        : isConnecting
+                        ? "Connecting to sensors…"
                         : "Waiting for thermal data…",
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: isDark ? Colors.white70 : Colors.grey.shade700,
-                    ),
+                    textAlign: TextAlign.center,
+                    style: PrismText.label.copyWith(color: c.textSecondary),
                   ),
-
                   const SizedBox(height: 4),
-
                   Text(
-                    "64 AMG8833 pixels",
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: isDark ? Colors.white38 : Colors.grey,
-                    ),
+                    "The heat map will appear when readings arrive.",
+                    textAlign: TextAlign.center,
+                    style: PrismText.bodySmall.copyWith(color: c.textMuted),
                   ),
                 ],
               ),
             )
           else
-            AspectRatio(
-              aspectRatio: 1,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: RepaintBoundary(
-                  child: CustomPaint(
-                    painter: ThermalMapPainter(
-                      pixels: _thermalPixels,
-                      minTemp: minTemp,
-                      maxTemp: maxTemp,
+            Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 340),
+                child: AspectRatio(
+                  aspectRatio: 1,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: RepaintBoundary(
+                      child: CustomPaint(
+                        painter: ThermalMapPainter(
+                          pixels: _thermalPixels,
+                          minTemp: minTemp,
+                          maxTemp: maxTemp,
+                        ),
+                        child: const SizedBox.expand(),
+                      ),
                     ),
-                    child: const SizedBox.expand(),
                   ),
                 ),
               ),
             ),
-
           const SizedBox(height: 12),
-
-          // ============================================================
-          // TEMPERATURE LEGEND
-          // ============================================================
           Row(
             children: [
               Text(
-                hasThermalData ? "${minTemp.toStringAsFixed(1)}°C" : "--",
-                style: TextStyle(
-                  fontSize: 10,
+                hasThermalData && !isConnecting
+                    ? "${minTemp.toStringAsFixed(1)}°C"
+                    : "--",
+                style: PrismText.bodySmall.copyWith(
+                  color: c.textSecondary,
                   fontWeight: FontWeight.w600,
-                  color: isDark ? Colors.white60 : Colors.grey,
                 ),
               ),
-
               const SizedBox(width: 8),
-
               Expanded(
                 child: Container(
                   height: 8,
@@ -2301,45 +2310,24 @@ class _DashboardScreenState extends State<DashboardScreen>
                   ),
                 ),
               ),
-
               const SizedBox(width: 8),
-
               Text(
-                hasThermalData ? "${skinTemp.toStringAsFixed(1)}°C" : "--",
-                style: TextStyle(
-                  fontSize: 10,
+                hasThermalData && !isConnecting
+                    ? "${maxTemp.toStringAsFixed(1)}°C"
+                    : "--",
+                style: PrismText.bodySmall.copyWith(
+                  color: c.textSecondary,
                   fontWeight: FontWeight.w600,
-                  color: isDark ? Colors.white60 : Colors.grey,
                 ),
               ),
             ],
           ),
-
           const SizedBox(height: 6),
-
-          // ============================================================
-          // DESCRIPTION
-          // ============================================================
           Text(
-            "Surface temperature distribution within AMG8833 field of view",
-            style: TextStyle(
-              fontSize: 9,
-              color: isDark ? Colors.white38 : Colors.grey,
-            ),
+            "Colors show surface temperature across the sensor's view.",
+            style: PrismText.bodySmall.copyWith(color: c.textMuted),
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _buildDot({required bool isActive, required Color color}) {
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 300),
-      width: isActive ? 16 : 6,
-      height: 6,
-      decoration: BoxDecoration(
-        color: isActive ? color : color.withValues(alpha: 0.3),
-        borderRadius: BorderRadius.circular(3),
       ),
     );
   }
@@ -2349,10 +2337,8 @@ class _DashboardScreenState extends State<DashboardScreen>
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Expanded(
-            child: _buildQuickStatsCard(isDark),
-          ),
-          const SizedBox(width: 5),
+          Expanded(child: _buildQuickStatsCard(isDark)),
+          const SizedBox(width: 12),
           Expanded(
             child: widget.sprinklerController == null
                 ? _buildSprinklerInfoCard(isDark)
@@ -2366,88 +2352,93 @@ class _DashboardScreenState extends State<DashboardScreen>
     );
   }
 
-    Widget _buildQuickStatsCard(bool isDark) {
-    const accent = Color(0xFFE53935);
-    final muted = isDark ? Colors.white60 : const Color(0xFF707070);
-
-    Widget stat(String label, String value) => Padding(
-      padding: const EdgeInsets.only(bottom: 8),
+  Widget _quickStat(String label, String? value) {
+    final c = context.prism;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label, style: TextStyle(fontSize: 10, color: muted)),
+          Text(label, style: PrismText.label.copyWith(color: c.textSecondary)),
+          const SizedBox(height: 2),
           Text(
-            value,
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.bold,
-              color: isDark ? Colors.white : Colors.black,
-            ),
-          ),
-        ],
-      ),
-    );
-
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: _bentoDecoration(isDark, accentColor: accent),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(6),
-                decoration: BoxDecoration(
-                  color: accent.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: const Icon(
-                  Symbols.bar_chart_4_bars,
-                  size: 15,
-                  color: accent,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  "Quick Stats",
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
-                    color: isDark ? Colors.white : Colors.black,
+            value ?? 'No reading yet',
+            style: value == null
+                ? PrismText.bodySmall.copyWith(
+                    fontWeight: FontWeight.w500,
+                    color: c.textMuted,
+                  )
+                : TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                    color: c.textPrimary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          stat(
-            "Max Pig Temperature Today",
-            _tempMaxToday == 0 ? '…' : '${_tempMaxToday.toStringAsFixed(1)}°C',
-          ),
-          stat(
-            "Max Ambient Temperature Today",
-            _airTempMaxToday == 0
-                ? '…'
-                : '${_airTempMaxToday.toStringAsFixed(1)}°C',
-          ),
-          stat(
-            "Max Ambient Humidity Today",
-            _humidityMaxToday == 0
-                ? '…'
-                : '${_humidityMaxToday.toStringAsFixed(1)}%',
           ),
         ],
       ),
     );
   }
 
-    Widget _buildSprinklerInfoCard(bool isDark) {
+  Widget _buildQuickStatsCard(bool isDark) {
+    final c = context.prism;
+    final maxPig = _tempMaxToday > 0 ? _tempMaxToday : null;
+    final maxAir = _airTempMaxToday > 0 ? _airTempMaxToday : null;
+    final maxHum = _humidityMaxToday > 0 ? _humidityMaxToday : null;
+    return PrismCard(
+      padding: const EdgeInsets.all(16),
+      accent: c.pigTemp,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(7),
+                decoration: BoxDecoration(
+                  color: c.pigTemp.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(9),
+                ),
+                child: Icon(
+                  Symbols.bar_chart_4_bars,
+                  size: 17,
+                  color: c.pigTemp,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  "Today's highest",
+                  style: PrismText.cardTitle.copyWith(color: c.textPrimary),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          _quickStat(
+            "Pig Surface Temperature – AMG8833",
+            maxPig == null ? null : '${maxPig.toStringAsFixed(1)}°C',
+          ),
+          _quickStat(
+            "Air Temperature – DHT22",
+            maxAir == null ? null : '${maxAir.toStringAsFixed(1)}°C',
+          ),
+          _quickStat(
+            "Air Humidity – DHT22",
+            maxHum == null ? null : '${maxHum.toStringAsFixed(1)}%',
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSprinklerInfoCard(bool isDark) {
+    final c = context.prism;
     final controller = widget.sprinklerController;
     final run = controller?.latestStartedRun;
     final loggedStart = run?.startedAt?.toLocal();
-    final activeStart = controller?.activeRun?.startedAt?.toLocal() ??
+    final activeStart =
+        controller?.activeRun?.startedAt?.toLocal() ??
         (_localIsActivated ? _sprinklerActivatedAt : null);
     var start = _lastActivationAt;
     if (activeStart != null && (start == null || activeStart.isAfter(start))) {
@@ -2456,8 +2447,10 @@ class _DashboardScreenState extends State<DashboardScreen>
     var duration = _duration;
     // Device logs and live telemetry use whole seconds. A phone command can
     // carry milliseconds for the same run.
-    if (loggedStart != null && (start == null ||
-        loggedStart.millisecondsSinceEpoch ~/ 1000 >= start.millisecondsSinceEpoch ~/ 1000)) {
+    if (loggedStart != null &&
+        (start == null ||
+            loggedStart.millisecondsSinceEpoch ~/ 1000 >=
+                start.millisecondsSinceEpoch ~/ 1000)) {
       start = loggedStart;
       final elapsed = run?.duration;
       if (elapsed != null && run?.status != RunStatus.inProgress) {
@@ -2466,307 +2459,295 @@ class _DashboardScreenState extends State<DashboardScreen>
             : '${elapsed.inSeconds}s';
       }
     }
-    const accent = Color(0xFF1E88E5);
-    final muted = isDark ? Colors.white60 : const Color(0xFF707070);
 
-    Widget stat(String label, String value, {Color? valueColor}) => Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label, style: TextStyle(fontSize: 10, color: muted)),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.bold,
-              color: valueColor ?? (isDark ? Colors.white : Colors.black),
-            ),
-          ),
-        ],
-      ),
-    );
-
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: _bentoDecoration(isDark, accentColor: accent),
+    return PrismCard(
+      padding: const EdgeInsets.all(16),
+      accent: c.pump,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
               Container(
-                padding: const EdgeInsets.all(6),
+                padding: const EdgeInsets.all(7),
                 decoration: BoxDecoration(
-                  color: accent.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(8),
+                  color: c.pump.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(9),
                 ),
-                child: const Icon(Symbols.shower, size: 15, color: accent),
+                child: Icon(Symbols.shower, size: 17, color: c.pump),
               ),
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
-                  "Sprinkler Info",
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
-                    color: isDark ? Colors.white : Colors.black,
-                  ),
+                  "Sprinkler details",
+                  style: PrismText.cardTitle.copyWith(color: c.textPrimary),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          stat(
-            "Status",
-            _sprinklerStatus,
-            valueColor: _sprinklerStatus == "ON" ? Colors.green : null,
+          const SizedBox(height: 12),
+          _quickStat(
+            "Last run time",
+            start == null
+                ? (_lastActivated == "--" ? null : _lastActivated)
+                : DateFormat('h:mm a').format(start),
           ),
-          stat(
-            "Last Activated Time",
-            start == null ? _lastActivated : DateFormat('h:mm a').format(start),
+          _quickStat(
+            "Last run date",
+            start == null
+                ? (_date == "--" ? null : _date)
+                : DateFormat('MMM d, yyyy').format(start),
           ),
-          stat(
-            "Last Activated Date",
-            start == null ? _date : DateFormat('MMM dd').format(start),
-          ),
-          stat("Duration", duration),
+          _quickStat("Duration", duration == "--" ? null : duration),
         ],
       ),
     );
   }
 
-  Widget _buildInfoCard(
-    bool isDark,
-    IconData icon,
-    String title,
-    List<String> items,
-    Color iconColor,
-  ) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: _bentoDecoration(isDark, accentColor: iconColor),
+  Widget _buildVaxCard(bool isDark) {
+    final c = context.prism;
+    final name = _vaxMedName.trim();
+    final hasVax = name.isNotEmpty && name != '--';
+    return PrismCard(
+      padding: const EdgeInsets.all(16),
+      accent: c.warning,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
               Container(
-                padding: const EdgeInsets.all(6),
+                padding: const EdgeInsets.all(7),
                 decoration: BoxDecoration(
-                  color: iconColor.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(8),
+                  color: c.warning.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(9),
                 ),
-                child: Icon(icon, size: 15, color: iconColor),
+                child: Icon(Symbols.calendar_month, size: 17, color: c.warning),
               ),
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
-                  title,
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
-                    color: isDark ? Colors.white : Colors.black,
-                  ),
+                  "Next vaccination",
+                  style: PrismText.cardTitle.copyWith(color: c.textPrimary),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          ...items.map(
-            (e) => Padding(
-              padding: const EdgeInsets.symmetric(vertical: 2),
-              child: Text(
-                e,
-                style: TextStyle(
-                  color: isDark ? Colors.white60 : const Color(0xFF707070),
-                  fontSize: 12,
-                ),
+          const SizedBox(height: 12),
+          if (!hasVax)
+            Text(
+              "No upcoming vaccination",
+              style: PrismText.bodySmall.copyWith(color: c.textSecondary),
+            )
+          else ...[
+            Text(
+              name,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                color: c.textPrimary,
               ),
             ),
-          ),
+            const SizedBox(height: 4),
+            Text(
+              _vaxDateLabel == '--' ? 'Date to be confirmed' : _vaxDateLabel,
+              style: PrismText.bodySmall.copyWith(color: c.textSecondary),
+            ),
+          ],
         ],
       ),
     );
   }
 
   Widget _buildBottomStatsRow(bool isDark) {
-    return Row(
-      children: [
-        Expanded(
-          child: _buildInfoCard(
-            isDark,
-            Symbols.calendar_month,
-            "Vax Schedule",
-            ["Vax name: $_vaxMedName", "Date: $_vaxDateLabel"],
-            const Color(0xFFFB8C00),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < 360) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildVaxCard(isDark),
+              const SizedBox(height: 12),
+              _buildWaterLevelCard(isDark),
+            ],
+          );
+        }
+        return IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(child: _buildVaxCard(isDark)),
+              const SizedBox(width: 12),
+              Expanded(child: _buildWaterLevelCard(isDark)),
+            ],
           ),
-        ),
-        const SizedBox(width: 5),
-        Expanded(child: _buildWaterLevelCard(isDark)),
-      ],
+        );
+      },
     );
   }
 
   Widget _buildWaterLevelCard(bool isDark) {
-    // Same offline rule used by the weather card: sensor offline OR no internet
+    final c = context.prism;
+    // Same offline rule used by the readings row: sensor offline OR no internet
     final sensStatus = LiveSensorService.sensorStatus.value;
     final connStatus = LiveSensorService.connectionStatus.value;
+    final isConnecting = _isSensorConnecting;
     final isOffline =
-        sensStatus == "Sensor Offline" || connStatus == "No Connection";
+        !isConnecting &&
+        (sensStatus == "Sensor Offline" || connStatus == "No Connection");
+    final hasLiveLink = !isOffline && !isConnecting;
 
-    // When offline, force Unknown regardless of the last stored value
-    final displayStatus = isOffline ? "Unknown" : _waterStatus;
-    final displayPct = isOffline ? 0.0 : _waterPct;
+    // When offline or still connecting, force Unknown regardless of the last stored value
+    final displayStatus = hasLiveLink ? _waterStatus : "Unknown";
+    final displayPct = hasLiveLink ? _waterPct : 0.0;
 
-    final statusColor = switch (displayStatus) {
-      "Full" => Colors.green,
-      "Normal" => Colors.blue,
-      "Low" => Colors.orange,
-      "Empty" || "Critical" => Colors.red.shade900,
-      _ => Colors.grey,
-    };
+    final StatusTone tone;
+    final String statusLabel;
+    if (isConnecting) {
+      tone = StatusTone.info;
+      statusLabel = "Checking";
+    } else {
+      switch (displayStatus) {
+        case "Full":
+          tone = StatusTone.success;
+          statusLabel = "Full";
+        case "Normal":
+          tone = StatusTone.info;
+          statusLabel = "Normal";
+        case "Low":
+          tone = StatusTone.warning;
+          statusLabel = "Low";
+        case "Empty":
+        case "Critical":
+          tone = StatusTone.danger;
+          statusLabel = displayStatus;
+        default:
+          tone = StatusTone.neutral;
+          statusLabel = "Unknown";
+      }
+    }
+    final barColor = c.toneFg(tone);
 
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: _bentoDecoration(
-        isDark,
-        accentColor: const Color(0xFF1E88E5),
-      ),
+    return PrismCard(
+      padding: const EdgeInsets.all(16),
+      accent: c.water,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
               Container(
-                padding: const EdgeInsets.all(6),
+                padding: const EdgeInsets.all(7),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF1E88E5).withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(8),
+                  color: c.water.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(9),
                 ),
-                child: const Icon(
-                  Symbols.water_medium,
-                  size: 15,
-                  color: Color(0xFF1E88E5),
-                ),
+                child: Icon(Symbols.water_medium, size: 17, color: c.water),
               ),
               const SizedBox(width: 8),
-              Text(
-                "Water Level",
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13,
-                  color: isDark ? Colors.white : Colors.black,
+              Expanded(
+                child: Text(
+                  "Water level",
+                  style: PrismText.cardTitle.copyWith(color: c.textPrimary),
                 ),
               ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Text(
+                (isOffline || isConnecting)
+                    ? "--"
+                    : "${displayPct.toStringAsFixed(0)}%",
+                style: TextStyle(
+                  fontSize: 25,
+                  fontWeight: FontWeight.w800,
+                  color: c.textPrimary,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+              const Spacer(),
+              StatusPill(label: statusLabel, tone: tone, dense: true),
             ],
           ),
           const SizedBox(height: 10),
-          Text(
-            isOffline
-                ? "Level: --"
-                : "Level: ${displayPct.toStringAsFixed(0)}%",
-            style: TextStyle(
-              color: isDark ? Colors.white60 : const Color(0xFF707070),
-              fontSize: 12,
-            ),
-          ),
-          const SizedBox(height: 4),
-          Row(
-            children: [
-              Text(
-                "Status: ",
-                style: TextStyle(
-                  color: isDark ? Colors.white60 : const Color(0xFF707070),
-                  fontSize: 12,
-                ),
-              ),
-              Text(
-                // Capitals, like LOW / NORMAL / HIGH on the other screens.
-                displayStatus.toUpperCase(),
-                style: TextStyle(
-                  color: statusColor,
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
           ClipRRect(
             borderRadius: BorderRadius.circular(4),
             child: LinearProgressIndicator(
               value: (displayPct / 100).clamp(0.0, 1.0),
-              minHeight: 6,
-              backgroundColor: isDark ? Colors.white12 : Colors.grey.shade200,
-              valueColor: AlwaysStoppedAnimation<Color>(statusColor),
+              minHeight: 7,
+              backgroundColor: c.surfaceAlt,
+              valueColor: AlwaysStoppedAnimation<Color>(barColor),
             ),
           ),
+          if (isOffline || isConnecting)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                isConnecting ? "Checking sensor connection…" : "Sensor offline",
+                style: PrismText.bodySmall.copyWith(color: c.textSecondary),
+              ),
+            ),
         ],
       ),
     );
   }
 
   Widget _buildRecommendationCard(bool isDark) {
-    Color conditionColor = Colors.grey;
-    if (_mlCondition == "Good") conditionColor = Colors.green;
-    if (_mlCondition == "Needs Attention") conditionColor = Colors.amber;
-    if (_mlCondition == "High Risk") conditionColor = Colors.red;
-    final mutedText = isDark ? Colors.white60 : const Color(0xFF707070);
+    final c = context.prism;
+    final StatusTone tone;
+    if (_mlCondition == "Good") {
+      tone = StatusTone.success;
+    } else if (_mlCondition == "Needs Attention") {
+      tone = StatusTone.warning;
+    } else if (_mlCondition == "High Risk") {
+      tone = StatusTone.danger;
+    } else {
+      tone = StatusTone.neutral;
+    }
+    final conditionColor = c.toneFg(tone);
+    final mutedText = c.textSecondary;
     final hasForecast = _mlForecast15 != null && _mlForecast30 != null;
 
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: _bentoDecoration(isDark, accentColor: conditionColor),
+    return PrismCard(
+      accent: conditionColor,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
               Container(
-                padding: const EdgeInsets.all(6),
+                padding: const EdgeInsets.all(7),
                 decoration: BoxDecoration(
-                  color: conditionColor.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(8),
+                  color: conditionColor.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(9),
                 ),
                 child: Icon(
                   Icons.lightbulb_outline,
-                  size: 15,
+                  size: 18,
                   color: conditionColor,
                 ),
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  "Temperature Forecast",
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
-                    color: isDark ? Colors.white : Colors.black,
-                  ),
+                  "Temperature forecast",
+                  style: PrismText.cardTitle.copyWith(color: c.textPrimary),
                 ),
+              ),
+              Tooltip(
+                message:
+                    "Forecast for pig surface temperature over the next 30 minutes, "
+                    "generated by the PRiSM model from recent sensor readings.",
+                child: Icon(Icons.info_outline, size: 18, color: c.textMuted),
               ),
               const SizedBox(width: 8),
               if (!_mlLoading && _mlCondition.isNotEmpty)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 3,
-                  ),
-                  decoration: BoxDecoration(
-                    color: conditionColor.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: conditionColor, width: 1),
-                  ),
-                  child: Text(
-                    _mlCondition,
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: conditionColor,
-                    ),
-                  ),
-                ),
+                StatusPill(label: _mlCondition, tone: tone),
             ],
           ),
           const SizedBox(height: 10),
@@ -2781,19 +2762,16 @@ class _DashboardScreenState extends State<DashboardScreen>
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    "Forecasting pig temperature...",
-                    style: TextStyle(fontSize: 12, color: mutedText),
+                    "Forecasting pig surface temperature...",
+                    style: PrismText.bodySmall.copyWith(color: mutedText),
                   ),
                 ),
               ],
             )
           else if (_mlRecommendations.isEmpty)
             Text(
-              "No recommendations at this time. Check your sensor connection.",
-              style: TextStyle(
-                fontSize: 12,
-                color: isDark ? Colors.white60 : const Color(0xFF707070),
-              ),
+              "No forecast yet. Check your sensor connection.",
+              style: PrismText.bodySmall.copyWith(color: mutedText),
             )
           else ...[
             if (hasForecast)
@@ -2801,17 +2779,17 @@ class _DashboardScreenState extends State<DashboardScreen>
                 padding: const EdgeInsets.only(bottom: 6),
                 child: Row(
                   children: [
-                    Icon(Icons.thermostat, size: 14, color: conditionColor),
+                    Icon(Icons.thermostat, size: 15, color: conditionColor),
                     const SizedBox(width: 4),
                     Expanded(
                       child: Text(
-                        "Pig temp forecast:  "
+                        "Pig Surface Temperature – AMG8833:  "
                         "${_mlForecast15!.toStringAsFixed(1)}°C in 15 min  ·  "
                         "${_mlForecast30!.toStringAsFixed(1)}°C in 30 min",
                         style: TextStyle(
-                          fontSize: 12,
+                          fontSize: 13,
                           fontWeight: FontWeight.w600,
-                          color: isDark ? Colors.white : Colors.black87,
+                          color: c.textPrimary,
                         ),
                       ),
                     ),
@@ -2824,12 +2802,15 @@ class _DashboardScreenState extends State<DashboardScreen>
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(Icons.arrow_right, size: 16, color: conditionColor),
-                    const SizedBox(width: 4),
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Icon(Icons.circle, size: 6, color: conditionColor),
+                    ),
+                    const SizedBox(width: 8),
                     Expanded(
                       child: Text(
                         r,
-                        style: TextStyle(color: mutedText, fontSize: 12),
+                        style: PrismText.bodySmall.copyWith(color: mutedText),
                       ),
                     ),
                   ],
@@ -2841,22 +2822,16 @@ class _DashboardScreenState extends State<DashboardScreen>
             Padding(
               padding: const EdgeInsets.only(top: 10),
               child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Icon(
-                    Icons.memory,
-                    size: 11,
-                    color: isDark ? Colors.white30 : Colors.black26,
-                  ),
-                  const SizedBox(width: 4),
+                  Icon(Icons.info_outline, size: 14, color: c.textMuted),
+                  const SizedBox(width: 5),
                   Expanded(
                     child: Text(
                       _mlSyntheticOnly
-                          ? "PRISM forecast model · prototype (trained on simulated data)"
-                          : "PRISM forecast model · live sensor data",
-                      style: TextStyle(
-                        fontSize: 10,
-                        color: isDark ? Colors.white30 : Colors.black38,
-                      ),
+                          ? "Experimental forecast model · trained on simulated data"
+                          : "Forecast model · using live sensor data",
+                      style: PrismText.caption.copyWith(color: c.textMuted),
                     ),
                   ),
                 ],
@@ -2868,9 +2843,9 @@ class _DashboardScreenState extends State<DashboardScreen>
               child: Text(
                 _mlDisclaimer,
                 style: TextStyle(
-                  fontSize: 10,
+                  fontSize: 12,
                   fontStyle: FontStyle.italic,
-                  color: isDark ? Colors.white30 : Colors.black38,
+                  color: c.textMuted,
                 ),
               ),
             ),

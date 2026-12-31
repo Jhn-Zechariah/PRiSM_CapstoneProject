@@ -267,7 +267,7 @@ class _LandingPageState extends State<LandingPage>
                     'PRISM is a pig monitoring system designed to help '
                     'farmers monitor the health, environment, and overall well-being '
                     'of their pigs in real time. Through IoT-powered technology, the '
-                    'application tracks surface body temperature and environmental humidity, '
+                    'application tracks pig surface temperature and air humidity, '
                     'while also providing a remotely controlled cooling system to help '
                     'regulate heat when necessary. PRISM also allows farmers to manage '
                     'feeding and medication records and uses machine learning to '
@@ -294,7 +294,7 @@ class _LandingPageState extends State<LandingPage>
                     icon: Icons.monitor_heart_outlined,
                     title: 'Real-time Monitoring',
                     description:
-                        'Track pigs body temperature and environmental humidity in real time to ensure optimal conditions.',
+                        'Track pig surface temperature, air humidity and air temperature in real time to ensure optimal conditions.',
                     textColor: textColor,
                     subtitleColor: subtitleColor,
                   ),

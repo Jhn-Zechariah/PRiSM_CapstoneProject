@@ -16,8 +16,13 @@ import '../cubits/medicine_states.dart';
 
 class MedicineStocksPage extends StatefulWidget {
   final VoidCallback? onSwitchToPigMeds;
+  final bool showBackButton;
 
-  const MedicineStocksPage({super.key, this.onSwitchToPigMeds});
+  const MedicineStocksPage({
+    super.key,
+    this.onSwitchToPigMeds,
+    this.showBackButton = false,
+  });
 
   @override
   State<MedicineStocksPage> createState() => _MedicineStocksPageState();
@@ -70,16 +75,24 @@ class _MedicineStocksPageState extends State<MedicineStocksPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const AppTopBar(),
+          AppTopBar(
+            title: 'Healthcare',
+            showBackButton: widget.showBackButton,
+          ),
           const SizedBox(height: 11),
 
           CustomFeatureHeader(
             title: 'Healthcare',
             icon: Symbols.vaccines,
-            trailing: IconButton(
-              icon: const Icon(Icons.add, size: 28),
-              color: isDarkMode ? Colors.white : Colors.black,
-              onPressed: _showAddNewItemDialog,
+            trailing: Semantics(
+              button: true,
+              label: 'Add Medicine',
+              child: IconButton(
+                tooltip: 'Add Medicine',
+                icon: const Icon(Icons.add, size: 28),
+                color: isDarkMode ? Colors.white : Colors.black,
+                onPressed: _showAddNewItemDialog,
+              ),
             ),
           ),
 

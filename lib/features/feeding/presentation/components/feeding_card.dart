@@ -48,46 +48,87 @@ class FeedingCard extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Text(
-                            '${pig.breed} | ${pig.displayId}',
-                            style: TextStyle(
-                              fontSize: 18,
-                              fontWeight: FontWeight.bold,
-                              color: textColor,
+                          Expanded(
+                            child: Text(
+                              '${pig.breed} | ${pig.displayId}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.bold,
+                                color: textColor,
+                              ),
                             ),
                           ),
+                          const SizedBox(width: 8),
                           Row(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              if (isExpanded) ...[
-                                GestureDetector(
-                                  onTap: () {
-                                    final feedingCubit = context.read<FeedingRecordCubit>();
+                              if (isExpanded)
+                                Tooltip(
+                                  message: 'Add Feeding Record',
+                                  excludeFromSemantics: true,
+                                  child: Semantics(
+                                    button: true,
+                                    label:
+                                        'Add feeding record for ${pig.displayId}',
+                                    child: IconButton(
+                                      constraints: const BoxConstraints(
+                                        minWidth: 44,
+                                        minHeight: 44,
+                                      ),
+                                      padding: EdgeInsets.zero,
+                                      icon: Icon(
+                                        Icons.add,
+                                        size: 26,
+                                        color: textColor,
+                                      ),
+                                      onPressed: () {
+                                        final feedingCubit = context
+                                            .read<FeedingRecordCubit>();
 
-                                    showDialog(
-                                      context: context,
-                                      builder: (dialogContext) {
-                                        return BlocProvider.value(
-                                          value: feedingCubit,
-                                          child: PigFeedCardPopUp(
-                                            pig: pig, // 🔹 Passing the whole pig object
-                                            pigColor: color,
-                                          ),
+                                        showDialog(
+                                          context: context,
+                                          builder: (dialogContext) {
+                                            return BlocProvider.value(
+                                              value: feedingCubit,
+                                              child: PigFeedCardPopUp(
+                                                pig: pig, // 🔹 Passing the whole pig object
+                                                pigColor: color,
+                                              ),
+                                            );
+                                          },
                                         );
                                       },
-                                    );
-                                  },
-                                  child: Icon(Icons.add, size: 26, color: textColor),
+                                    ),
+                                  ),
                                 ),
-                                const SizedBox(width: 12),
-                              ],
-                              GestureDetector(
-                                onTap: onToggleExpand,
-                                child: Icon(
-                                  isExpanded ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down,
-                                  size: 28,
-                                  color: textColor,
+                              Tooltip(
+                                message: isExpanded
+                                    ? 'Collapse Feeding Details'
+                                    : 'Expand Feeding Details',
+                                excludeFromSemantics: true,
+                                child: Semantics(
+                                  button: true,
+                                  label: isExpanded
+                                      ? 'Collapse feeding details for ${pig.displayId}'
+                                      : 'Expand feeding details for ${pig.displayId}',
+                                  child: IconButton(
+                                    constraints: const BoxConstraints(
+                                      minWidth: 44,
+                                      minHeight: 44,
+                                    ),
+                                    padding: EdgeInsets.zero,
+                                    icon: Icon(
+                                      isExpanded
+                                          ? Icons.keyboard_arrow_up
+                                          : Icons.keyboard_arrow_down,
+                                      size: 28,
+                                      color: textColor,
+                                    ),
+                                    onPressed: onToggleExpand,
+                                  ),
                                 ),
                               ),
                             ],

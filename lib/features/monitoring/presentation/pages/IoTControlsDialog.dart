@@ -18,7 +18,9 @@ class _IoTControlsDialogState extends State<IoTControlsDialog> {
   bool isSprinklerAuto = true;
 
   // Allowed ranges for the IoT thresholds. Adjust these with your adviser.
-  static const double _minTemp = 32.0;
+  // Min surface temperature matches the firestore.rules guard (34-37 C) so the
+  // dialog rejects values the backend would refuse.
+  static const double _minTemp = 34.0;
   static const double _maxTempLimit = 37.0;
   static const double _minHumidity = 60.0;
   static const double _maxHumidityLimit = 70.0;
@@ -217,7 +219,7 @@ class _IoTControlsDialogState extends State<IoTControlsDialog> {
             tempValue < _minTemp ||
             tempValue > _maxTempLimit)) {
       _showError(
-        "Max body temperature must be between ${_minTemp.toStringAsFixed(0)} and ${_maxTempLimit.toStringAsFixed(0)} °C",
+        "Max surface temperature must be between ${_minTemp.toStringAsFixed(0)} and ${_maxTempLimit.toStringAsFixed(0)} °C",
       );
       return;
     }
@@ -392,9 +394,9 @@ class _IoTControlsDialogState extends State<IoTControlsDialog> {
             _buildInputRow(
               context: context,
               dotColor: Colors.blue[900]!,
-              label: 'Max body temperature',
+              label: 'Max surface temperature',
               controller: _tempController,
-              hintText: '32–37 °C',
+              hintText: '34–37 °C',
               enabled: isIotEnabled,
               inputFormatters: [_decimalFormatter],
             ),
@@ -456,6 +458,18 @@ class _IoTControlsDialogState extends State<IoTControlsDialog> {
                 FilteringTextInputFormatter.digitsOnly,
                 LengthLimitingTextInputFormatter(2),
               ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Automatic activation is executed by the ESP32 controller using '
+              'the schedule and Max surface temperature saved here. Keep the '
+              'controller powered and online; the app stores settings and '
+              'sends reminders but does not switch the relay itself.',
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.35,
+                color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.75),
+              ),
             ),
             const SizedBox(height: 24),
 

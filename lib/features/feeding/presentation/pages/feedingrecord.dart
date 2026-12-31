@@ -16,7 +16,9 @@ import 'selectpigfeedpopup.dart';
 import 'feedinghistory.dart';
 
 class FeedingRecordsPage extends StatefulWidget {
-  const FeedingRecordsPage({super.key});
+  final bool showBackButton;
+
+  const FeedingRecordsPage({super.key, this.showBackButton = false});
 
   @override
   State<FeedingRecordsPage> createState() => _FeedingRecordsPageState();
@@ -39,7 +41,10 @@ class _FeedingRecordsPageState extends State<FeedingRecordsPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const AppTopBar(),
+          AppTopBar(
+            title: 'Feeding Records',
+            showBackButton: widget.showBackButton,
+          ),
           const SizedBox(height: 16),
           Expanded(
             child: BlocBuilder<PigCubit, PigState>(
@@ -66,28 +71,33 @@ class _FeedingRecordsPageState extends State<FeedingRecordsPage> {
                       CustomFeatureHeader(
                         title: 'Feeding Records',
                         icon: Symbols.yoshoku,
-                        trailing: IconButton(
-                          icon: const Icon(Icons.add, size: 28),
-                          color: isDarkMode ? Colors.white : Colors.black,
-                          onPressed: () {
-                            if (activePigs.isEmpty) return;
+                        trailing: Semantics(
+                          button: true,
+                          label: 'Add Feeding Record',
+                          child: IconButton(
+                            tooltip: 'Add Feeding Record',
+                            icon: const Icon(Icons.add, size: 28),
+                            color: isDarkMode ? Colors.white : Colors.black,
+                            onPressed: () {
+                              if (activePigs.isEmpty) return;
 
-                            final feedingCubit =
-                            context.read<FeedingRecordCubit>();
+                              final feedingCubit =
+                              context.read<FeedingRecordCubit>();
 
-                            showDialog(
-                              context: context,
-                              builder: (dialogContext) {
-                                return BlocProvider.value(
-                                  value: feedingCubit,
-                                  child: SelectPigFeedPopup(
-                                    pigs: activePigs,
-                                    pigColor: const Color(0xFF2563EB),
-                                  ),
-                                );
-                              },
-                            );
-                          },
+                              showDialog(
+                                context: context,
+                                builder: (dialogContext) {
+                                  return BlocProvider.value(
+                                    value: feedingCubit,
+                                    child: SelectPigFeedPopup(
+                                      pigs: activePigs,
+                                      pigColor: const Color(0xFF2563EB),
+                                    ),
+                                  );
+                                },
+                              );
+                            },
+                          ),
                         ),
                       ),
 
