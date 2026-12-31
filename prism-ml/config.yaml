@@ -37,9 +37,9 @@ normal_band:
     max: 70.0
     source: "Kim et al. 2021; Jin et al. 2022; Li et al. 2023"
   pigBodyTemp:
-    min: 34.0
+    min: 32.0
     max: 37.0
-    source: "Gomez-Prado et al. 2022; Valavan et al. 2024; Teixeira et al. 2020"
+    source: "PRiSM farm setting (32 C minimum), adapted from the 34-37 C literature band (Gomez-Prado et al. 2022, Valavan et al. 2024, Teixeira et al. 2020)"
 
 # B. Field-observed ranges from the deployed sensors (real readings so far).
 #    Field air temperatures overlap band A and reach 32 C. Humidity reaches
