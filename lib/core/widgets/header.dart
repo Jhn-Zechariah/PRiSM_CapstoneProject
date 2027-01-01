@@ -21,29 +21,38 @@ class CustomFeatureHeader extends StatelessWidget {
     final contentColor = isDark ? Colors.white : Colors.black;
 
     return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        Row(
-          children: [
-            Icon(
-              icon,
-              size: 32,
-              color: contentColor,
-            ),
-            const SizedBox(width: 12),
-            Text(
-              title,
-              style: TextStyle(
-                fontSize: 24,
-                fontWeight: FontWeight.w900,
+        Expanded(
+          child: Row(
+            children: [
+              Icon(
+                icon,
+                size: 32,
                 color: contentColor,
               ),
-            ),
-          ],
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.w900,
+                    color: contentColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
 
         // Safely display the trailing widget if one was provided
-        ?trailing,
+        if (trailing != null) ...[
+          const SizedBox(width: 8),
+          trailing!,
+        ],
       ],
     );
   }

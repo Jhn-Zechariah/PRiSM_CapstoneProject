@@ -17,6 +17,7 @@ project:
 
 firestore:
   sprinkler_logs_collection: sprinkler_logs      # one doc per finished run: timestamp (start), durationSec, type
+  forecast_history_collection: forecast_history # successful forecasts stored for actual-vs-predicted checks
   timestamp_field: timestamp
 
 # -----------------------------------------------------------------------------

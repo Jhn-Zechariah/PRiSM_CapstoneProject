@@ -4,13 +4,24 @@ import 'package:prism_app/core/services/account_cache_policy.dart';
 import '../domain/sprinkler_recommendation.dart';
 
 class SprinklerRead<T> {
-  const SprinklerRead(this.value, {required this.fromCache});
+    const SprinklerRead(this.value, {required this.fromCache, this.hasMore});
 
   final T? value;
   final bool fromCache;
+  final bool? hasMore;
 }
 
-class SprinklerRepository {
+/// The history query surface used by the Sprinkler Logs screen.
+abstract interface class SprinklerLogsRepository {
+  Stream<SprinklerRead<List<SprinklerRun>>> watchRuns({
+    DateTime? from,
+    DateTime? until,
+    int? limit,
+    ActivationMode? mode,
+  });
+}
+
+class SprinklerRepository implements SprinklerLogsRepository {
   SprinklerRepository(this.uid, FirebaseFirestore firestore)
     : _logs = firestore.collection('sprinkler_logs'),
       _cycle = firestore.doc('sprinkler_state/reassessment');
@@ -37,15 +48,30 @@ class SprinklerRepository {
         );
       });
 
+  @override
   Stream<SprinklerRead<List<SprinklerRun>>> watchRuns({
     DateTime? from,
     DateTime? until,
     int? limit,
+    ActivationMode? mode,
   }) {
     Query<Map<String, dynamic>> query = _logs.orderBy(
       'timestamp',
       descending: true,
     );
+    // Keep every legacy activation value that [_activationMode] decodes as the
+    // selected mode, so server-side filtering matches the old client filter.
+    final types = switch (mode) {
+      ActivationMode.manual => const ['manual', 'LAN', 'lan', 'cloud'],
+      ActivationMode.automatic => const [
+        'automatic',
+        'auto',
+        'schedule',
+        'scheduled',
+      ],
+      null || ActivationMode.unknown => null,
+    };
+    if (types != null) query = query.where('type', whereIn: types);
     if (from != null) {
       query = query.where(
         'timestamp',
@@ -65,7 +91,11 @@ class SprinklerRepository {
                   .whereType<SprinklerRun>(),
             )
           : null;
-      return SprinklerRead(records, fromCache: cached);
+            return SprinklerRead(
+        records,
+        fromCache: cached,
+        hasMore: limit != null && snapshot.docs.length >= limit,
+      );
     });
   }
 }
@@ -281,7 +311,9 @@ DateTime sprinklerFarmDayStart(DateTime now) {
   for (final run in runs) {
     if (run.status == RunStatus.observed) {
       final observed = run.observedOffAt;
-      if (observed != null && !observed.isBefore(dayStart) && observed.isBefore(nextDay)) {
+      if (observed != null &&
+          !observed.isBefore(dayStart) &&
+          observed.isBefore(nextDay)) {
         count++;
         incomplete = true;
       }

@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:prism_app/core/services/account_cache_policy.dart';
+import 'package:prism_app/features/monitoring/domain/monitoring_time.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 typedef HourlySummaries = Map<int, Map<String, dynamic>>;
@@ -31,7 +32,7 @@ class HourlySummaryCache {
   Future<HourlySummaries> _read(DateTime start, DateTime end) async {
     if (!end.isAfter(start)) return {};
     final now = clock();
-    final first = DateTime(start.year, start.month, start.day, start.hour);
+    final first = monitoringFarmHourStart(start);
     final keys = <int>[];
     for (var hour = first; hour.isBefore(end);
         hour = hour.add(const Duration(hours: 1))) {
@@ -176,7 +177,7 @@ class MonitoringHistoryStore {
     final out = <int, Map<String, dynamic>>{};
     final runs = <List<DateTime>>[];
     DateTime? runStart;
-    var h = DateTime(start.year, start.month, start.day, start.hour);
+    var h = monitoringFarmHourStart(start);
     while (h.isBefore(end)) {
       final hit = disk[h.millisecondsSinceEpoch];
       if (hit != null && h.isBefore(settledBefore)) {
@@ -188,7 +189,7 @@ class MonitoringHistoryStore {
       } else {
         runStart ??= h;
       }
-      h = DateTime(h.year, h.month, h.day, h.hour + 1);
+      h = h.add(const Duration(hours: 1));
     }
     if (runStart != null) runs.add([runStart, h]);
 

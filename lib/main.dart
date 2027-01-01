@@ -44,11 +44,6 @@ void main() async {
     cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
   );
 
-  print("🔔 INITIALIZING NOTIFICATIONS...");
-  await initLocalNotifications();
-  final notificationService = NotificationService(FirebaseProfileRepo());
-  await notificationService.init();
-
   // 🔹 1. Load the saved theme mode BEFORE the app runs
   final prefs = await SharedPreferences.getInstance();
   final savedThemeIndex =
@@ -57,6 +52,21 @@ void main() async {
 
   // 🔹 2. Pass the saved theme into MyApp
   runApp(MyApp(initialTheme: initialThemeMode));
+
+  // 🔹 3. Notifications request permissions (blocking until the user answers),
+  // so initialize them after the first frame instead of before runApp().
+  unawaited(_initNotifications());
+}
+
+Future<void> _initNotifications() async {
+  try {
+    print("🔔 INITIALIZING NOTIFICATIONS...");
+    await initLocalNotifications();
+    final notificationService = NotificationService(FirebaseProfileRepo());
+    await notificationService.init();
+  } catch (error, stackTrace) {
+    print("Notification initialization failed: $error\n$stackTrace");
+  }
 }
 
 class MyApp extends StatefulWidget {

@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../domain/sprinkler_recommendation.dart';
+import 'sprinkler_confirmation.dart';
 import 'sprinkler_controller.dart';
 import 'sprinkler_formatting.dart';
 
@@ -37,7 +38,7 @@ class SprinklerRecommendationCard extends StatelessWidget {
           dark ? Colors.orange.shade300 : Colors.orange.shade900,
         ),
         AdviceAction.spraying => (
-          Symbols.sprinkler,
+          Symbols.shower,
           Theme.of(context).colorScheme.primary,
         ),
         AdviceAction.wait => (
@@ -94,9 +95,14 @@ class SprinklerRecommendationCard extends StatelessWidget {
               ),
               const SizedBox(height: 10),
               if (advice == null) ...[
-                if (controller.policyError)
-                  const Text('Unable to load sprinkler guidance.')
-                else
+                if (controller.policyError) ...[
+                  const Text(SprinklerMessages.guidanceFailed),
+                  const SizedBox(height: 4),
+                  TextButton(
+                    onPressed: controller.retry,
+                    child: const Text('Try Again'),
+                  ),
+                ] else
                   const LinearProgressIndicator(),
                 const SizedBox(height: 12),
               ] else ...[
@@ -190,7 +196,7 @@ class SprinklerRecommendationCard extends StatelessWidget {
                 ],
                 if (running != null && (advice.isRunning || isInspection))
                   Text(
-                    'Remaining operating time · ${formatSprinklerCountdown(running)}',
+                    'Time left · ${formatSprinklerCountdown(running)}',
                   ),
                 if (!advice.isRunning) ...[
                   const SizedBox(height: 8),
@@ -203,13 +209,13 @@ class SprinklerRecommendationCard extends StatelessWidget {
                 if (advice.intervalMinutes != null &&
                     (advice.isRunning || waiting)) ...[
                   const SizedBox(height: 8),
-                  Text('Reassessment interval · ${advice.intervalMinutes} min'),
+                  Text('Check again every ${advice.intervalMinutes} min'),
                 ],
                 if (controller.cycleError &&
                     advice.action == AdviceAction.unavailable)
                   TextButton(
                     onPressed: controller.retry,
-                    child: const Text('Retry history sync'),
+                    child: const Text('Try Again'),
                   ),
                 Theme(
                   data: Theme.of(
@@ -222,23 +228,25 @@ class SprinklerRecommendationCard extends StatelessWidget {
                     tilePadding: EdgeInsets.zero,
                     childrenPadding: const EdgeInsets.only(bottom: 12),
                     expandedCrossAxisAlignment: CrossAxisAlignment.start,
-                    title: const Text('View Details'),
+                    title: const Text('View details'),
                     children: [
                       Text(
-                        'Ambient temperature · ${formatSprinklerReading(advice.measurements.air, '°C')}',
+                        'Air temperature · ${formatSprinklerReading(advice.measurements.air, '°C')}',
                       ),
                       Text(
-                        'Relative humidity · ${formatSprinklerReading(advice.measurements.humidity, '%')}',
+                        'Humidity · ${formatSprinklerReading(advice.measurements.humidity, '%')}',
                       ),
                       Text(
-                        'Pig body surface temperature · ${formatSprinklerReading(advice.measurements.surface, '°C')}',
+                        'Pig surface temperature · ${formatSprinklerReading(advice.measurements.surface, '°C')}',
                       ),
-                      Text('THI · ${formatSprinklerReading(advice.thi, '')}'),
                       Text(
-                        'Environmental risk · ${advice.risk == null ? 'Unavailable' : sprinklerRiskLabel(advice.risk!)}',
+                        'Heat stress index (THI) · ${formatSprinklerReading(advice.thi, '')}',
+                      ),
+                      Text(
+                        'Heat risk · ${advice.risk == null ? 'Unavailable' : sprinklerRiskLabel(advice.risk!)}',
                       ),
                       if (!advice.lastStopObserved)
-                        Text('Last completion · $lastSprinkling'),
+                        Text('Last sprinkling · $lastSprinkling'),
                       const SizedBox(height: 6),
                       Text(advice.reason),
                     ],
@@ -254,12 +262,11 @@ class SprinklerRecommendationCard extends StatelessWidget {
 
   String _dryingReminder(Duration remaining) {
     if (remaining < const Duration(minutes: 1)) {
-      return 'Check conditions again in less than a minute before sprinkling.';
+      return 'Check again in less than 1 minute.';
     }
 
     const minute = Duration.microsecondsPerMinute;
     final minutes = (remaining.inMicroseconds + minute - 1) ~/ minute;
-    return 'Check conditions again in $minutes minute${minutes == 1 ? '' : 's'} '
-        'before sprinkling.';
+    return 'Check again in $minutes minute${minutes == 1 ? '' : 's'}.';
   }
 }

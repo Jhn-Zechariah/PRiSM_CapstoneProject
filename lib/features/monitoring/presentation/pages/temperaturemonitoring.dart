@@ -2,9 +2,12 @@ import 'package:prism_app/core/services/account_cache_policy.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
+import 'package:intl/intl.dart' show DateFormat;
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:prism_app/core/theme/app_theme.dart';
+import 'package:prism_app/core/widgets/prism_ui.dart';
 import 'package:prism_app/core/widgets/app_top_bar.dart';
 import 'package:prism_app/core/widgets/snackbar.dart';
 import '../../../../core/widgets/build_tab_bar.dart';
@@ -13,26 +16,23 @@ import 'package:prism_app/features/monitoring/data/today_readings_store.dart';
 import 'package:prism_app/features/monitoring/data/sensor_database.dart';
 import 'package:prism_app/features/monitoring/data/monitoring_history_store.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_confirmation.dart';
+import 'package:prism_app/features/sprinkler/presentation/sprinkler_control_card.dart';
 import 'package:prism_app/features/sprinkler/presentation/sprinkler_controller.dart';
-// Change this to the real path of your Analytics page
-import 'package:prism_app/features/monitoring/presentation/pages/analytics_screen.dart';
+import 'package:prism_app/features/monitoring/domain/monitoring_thresholds.dart';
+import 'package:prism_app/features/monitoring/presentation/pages/reports_screen.dart';
 
-const List<String> kTimeRanges = ['This Month', 'This Week', 'Today', 'Custom'];
+// Display order shared with the Humidity screen and Analytics. The internal
+// range index stays legacy (0 = 30 days, 1 = 7 days, 2 = Today, 3 = Custom);
+// [_kTempRangeOrder] maps the visible tab position to that index.
+const List<String> kTimeRanges = ['Today', '7 days', '30 days', 'Custom'];
+const List<int> _kTempRangeOrder = [2, 1, 0, 3];
 const int _kHourlyMinSpanHours =
     6; // ranges this long or longer use sensor_readings_hourly
 
-String _formatDateTime(DateTime dt) {
-  final d = dt.day.toString().padLeft(2, '0');
-  final m = dt.month.toString().padLeft(2, '0');
-  final h = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
-  final min = dt.minute.toString().padLeft(2, '0');
-  final p = dt.hour < 12 ? 'AM' : 'PM';
-  return '$d/$m/${dt.year}  $h:$min $p';
-}
+String _formatDateTime(DateTime dt) =>
+    DateFormat('MMM d, yyyy h:mm a').format(dt);
 
-String _formatDate(DateTime d) =>
-    '${d.day.toString().padLeft(2, '0')}/'
-    '${d.month.toString().padLeft(2, '0')}/${d.year}';
+String _formatDate(DateTime d) => DateFormat('MMM d, yyyy').format(d);
 
 String _formatTime(TimeOfDay t) {
   final h = t.hour == 0
@@ -85,10 +85,28 @@ const int _kTodayTail = 360; // same as rawTailCount on the Today chart
 const double _kFitLeftPad = 52;
 const double _kFitBottomPad = 60;
 
-const List<String> _kDayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const List<String> _kDayNames = [
+  'Mon',
+  'Tue',
+  'Wed',
+  'Thu',
+  'Fri',
+  'Sat',
+  'Sun',
+];
 const List<String> _kMonthNames = [
-  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
 ];
 
 String _clock(DateTime d) {
@@ -149,11 +167,17 @@ class TemperatureMonitoring extends StatefulWidget {
   final VoidCallback? onSwitchToHumidity;
   final ValueChanged<double>? onMaxTempChanged;
   final SprinklerController? sprinklerController;
+
+  /// When true the screen is hosted inside the Monitoring hub, which owns the
+  /// top bar and the Temperature/Humidity switch.
+  final bool embeddedInHub;
+
   const TemperatureMonitoring({
     super.key,
     this.onSwitchToHumidity,
     this.onMaxTempChanged,
     this.sprinklerController,
+    this.embeddedInHub = false,
   });
 
   @override
@@ -164,6 +188,7 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
     with WidgetsBindingObserver {
   int _selectedTab = 0;
   int _selectedTimeRange = 2;
+  DateTime? _lastUpdated;
   bool _isSprinklerLoading = false;
   late bool _isLoading;
 
@@ -278,7 +303,10 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
         'lastTs': _lastDocTs?.millisecondsSinceEpoch,
       });
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('${_prefsKey}_${AccountCachePolicy.designatedUid}', payload);
+      await prefs.setString(
+        '${_prefsKey}_${AccountCachePolicy.designatedUid}',
+        payload,
+      );
     } catch (e) {
       debugPrint('[Temp persist] failed: $e');
     }
@@ -289,7 +317,9 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
     if (_minuteBufferToday.isNotEmpty || _syncing) return false;
     try {
       final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString('${_prefsKey}_${AccountCachePolicy.designatedUid}');
+      final raw = prefs.getString(
+        '${_prefsKey}_${AccountCachePolicy.designatedUid}',
+      );
       if (raw == null) return false;
       final m = jsonDecode(raw) as Map<String, dynamic>;
       if (m['day'] != SensorMemory.todayKey()) return false;
@@ -398,30 +428,6 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
       _minuteBufferToday.isNotEmpty &&
       _minuteBufferDayKey == SensorMemory.todayKey();
 
-  String get _tempStatus {
-    if (_currentTemp == null) return "";
-    final t = (_currentTemp! * 10).round() / 10;
-
-    if (t < 32.0) return "LOW";
-    if (t <= 37.0) return "NORMAL";
-    return "HIGH";
-  }
-
-  // Colored from the status word itself, so the color always agrees with
-  // it. Same colors as the Humidity screen: Low blue, Normal green, High red.
-  Color _tempStatusColor() {
-    switch (_tempStatus) {
-      case 'LOW':
-        return Colors.blue;
-      case 'NORMAL':
-        return Colors.green;
-      case 'HIGH':
-        return Colors.red;
-      default:
-        return Colors.grey;
-    }
-  }
-
   late final List<Map<String, double>> _chartData;
 
   List<Map<String, double>> get _activeChartData {
@@ -492,13 +498,12 @@ class _TemperatureMonitoringState extends State<TemperatureMonitoring>
     return _rangeStatCount > 0 ? _rangeStatSum / _rangeStatCount : null;
   }
 
-
   DateTime? _customStart;
   DateTime? _customEnd;
   bool _zoomAxis = false; // false = 0–50°C, true = 30–42°C
   bool _fitTodayToDay = false;
-double? _holdX;         // hours from range start of the held point
-double? _holdTemp;      // average reading of the held hour
+  double? _holdX; // hours from range start of the held point
+  double? _holdTemp; // average reading of the held hour
   Timer? _hourlyRefreshTimer;
   Timer? _todaySyncTimer;
 
@@ -865,7 +870,9 @@ double? _holdTemp;      // average reading of the held hour
 
     // Already loaded this hour: restore from memory, no Firestore reads.
     final cached = _rangeCache[rangeIndex];
-    if (AccountCachePolicy.canUseCache && cached != null && cached['key'] == rangeKey) {
+    if (AccountCachePolicy.canUseCache &&
+        cached != null &&
+        cached['key'] == rangeKey) {
       if (!mounted) return;
       setState(() {
         _minuteBufferCustom
@@ -1001,7 +1008,6 @@ double? _holdTemp;      // average reading of the held hour
       }
 
       for (final data in readings) {
-
         final raw = data['pigBodyTemp'];
         final timestamp = (data['timestamp'] as Timestamp?)?.toDate();
 
@@ -1160,7 +1166,10 @@ double? _holdTemp;      // average reading of the held hour
 
     final firstHour = DateTime(start.year, start.month, start.day, start.hour);
 
-    final summaries = await MonitoringHistoryStore.hourly(firstHour, effectiveEnd);
+    final summaries = await MonitoringHistoryStore.hourly(
+      firstHour,
+      effectiveEnd,
+    );
     if (requestId != _rangeRequestId) return [];
     var hasGaps = false;
 
@@ -1206,7 +1215,8 @@ double? _holdTemp;      // average reading of the held hour
 
       while (true) {
         final readings = await sensorHistoryPage(
-          cursor, segmentEnd.subtract(const Duration(milliseconds: 1)),
+          cursor,
+          segmentEnd.subtract(const Duration(milliseconds: 1)),
         );
 
         if (requestId != _rangeRequestId) return;
@@ -1352,7 +1362,7 @@ double? _holdTemp;      // average reading of the held hour
     final tempValid = data['pigBodyTempValid'] as bool? ?? true;
 
     if (!tempValid) {
-      debugPrint('[Temperature] Invalid AMG8833 live reading.');
+      debugPrint('[Temperature] Invalid thermal sensor live reading.');
 
       if (_currentTemp != null) {
         setState(() {
@@ -1375,6 +1385,7 @@ double? _holdTemp;      // average reading of the held hour
 
     setState(() {
       _currentTemp = tempLive;
+      _lastUpdated = DateTime.now();
       _isLoading = false;
       _addLivePoint(tempLive, data);
     });
@@ -1468,20 +1479,18 @@ double? _holdTemp;      // average reading of the held hour
     super.didChangeDependencies();
     final enabled = TickerMode.valuesOf(context).enabled;
     if (enabled && !_wasTickerEnabled) {
-      // Screen is visible again after navigating away.
-      if (_selectedTimeRange != 2) {
-        setState(() {
-          _selectedTimeRange = 2; // go back to the Today tab
-          _clearStatsForRangeSwitch();
-        });
+      // Screen is visible again after navigating away. Keep the user's
+      // selected range (state preservation) and only sync Today's data when
+      // Today is the active view.
+      if (_selectedTimeRange == 2) {
+        _seedLivePointFromLatest();
+        _scrollToNowSoon();
+        unawaited(
+          _syncToday().then((_) {
+            if (mounted && _selectedTimeRange == 2) _scrollToNowSoon();
+          }),
+        );
       }
-      _seedLivePointFromLatest();
-      _scrollToNowSoon();
-      unawaited(
-        _syncToday().then((_) {
-          if (mounted && _selectedTimeRange == 2) _scrollToNowSoon();
-        }),
-      );
     }
     _wasTickerEnabled = enabled;
   }
@@ -1602,8 +1611,16 @@ double? _holdTemp;      // average reading of the held hour
 
         _stopDurationTimer(keepDuration: true);
       }
+      if (mounted) {
+        CustomSnackbar.show(
+          context: context,
+          message: turnOn
+              ? SprinklerMessages.starting
+              : SprinklerMessages.stopping,
+        );
+      }
     } catch (_) {
-      _showSnackBar("Failed to send sprinkler command");
+      _showSnackBar(SprinklerMessages.commandFailed);
     } finally {
       if (mounted) setState(() => _isSprinklerLoading = false);
     }
@@ -1615,128 +1632,60 @@ double? _holdTemp;      // average reading of the held hour
     }
   }
 
-  Color _cardBg(bool isDark) => isDark ? const Color(0xFF1E1E1E) : Colors.white;
-  Color _textPrimary(bool isDark) =>
-      isDark ? Colors.white : const Color(0xFF1B3A4B);
-  Color _textSecondary(bool isDark) =>
-      isDark ? Colors.white54 : Colors.grey.shade500;
-  Color _dividerColor(bool isDark) =>
-      isDark ? Colors.white12 : Colors.grey.shade200;
-
-  BoxDecoration _bentoCard(bool isDark, {Color? accentColor}) => BoxDecoration(
-    color: _cardBg(isDark),
-    borderRadius: BorderRadius.circular(20),
-    border: Border.all(
-      color:
-          accentColor?.withValues(alpha: 0.2) ??
-          (isDark
-              ? Colors.white.withValues(alpha: 0.07)
-              : Colors.grey.shade200),
-      width: 1.2,
-    ),
-    boxShadow: [
-      BoxShadow(
-        color:
-            accentColor?.withValues(alpha: isDark ? 0.15 : 0.08) ??
-            Colors.black.withValues(alpha: isDark ? 0.35 : 0.07),
-        blurRadius: 16,
-        offset: const Offset(0, 6),
-      ),
-      if (!isDark)
-        BoxShadow(
-          color: Colors.white.withValues(alpha: 0.9),
-          blurRadius: 1,
-          offset: const Offset(0, -1),
-        ),
-    ],
-  );
+  // Theme-aware helpers backed by the shared Prism tokens.
+  Color _textSecondary(bool isDark) => context.prism.textSecondary;
 
   Widget _buildConnectionBadge() {
-    final Color badgeColor;
-    final Color bgColor;
+    final StatusTone tone;
     if (_connectionStatus == "Live") {
-      badgeColor = Colors.green;
-      bgColor = Colors.green.shade100;
+      tone = StatusTone.success;
     } else if (_connectionStatus == "Reconnecting..." ||
         _connectionStatus == "Connecting...") {
-      badgeColor = Colors.orange;
-      bgColor = Colors.orange.shade100;
+      tone = StatusTone.warning;
     } else {
-      badgeColor = Colors.red;
-      bgColor = Colors.red.shade100;
+      tone = StatusTone.danger;
     }
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: bgColor,
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.circle, size: 8, color: badgeColor),
-          const SizedBox(width: 4),
-          Text(
-            _connectionStatus,
-            style: TextStyle(fontSize: 11, color: badgeColor),
-          ),
-        ],
-      ),
-    );
+    return StatusPill(label: _connectionStatus, tone: tone, dense: true);
+  }
+
+  Future<void> _refresh() async {
+    if (_selectedTimeRange == 2) {
+      await _syncToday();
+    } else {
+      await _loadMinuteChartForRange(_selectedTimeRange);
+    }
   }
 
   bool _isSprinklerDialogOpen = false;
 
+  void _openTemperatureReport() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ReportsScreen(
+          controller: widget.sprinklerController,
+          initialFocus: ReportFocus.temperature,
+        ),
+      ),
+    );
+  }
+
   Future<void> _confirmSprinkler() async {
     if (_isSprinklerLoading || _isSprinklerDialogOpen) return;
     _isSprinklerDialogOpen = true;
-
     final isOn = sprinklerNotifier.value;
-
-    if (_sensorStatus != "Sensor Online" && !isOn) {
-      await showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
-          title: const Row(
-            children: [
-              Icon(Icons.sensors_off, color: Colors.red, size: 20),
-              SizedBox(width: 8),
-              Text('Sensor Offline'),
-            ],
-          ),
-          content: const Text(
-            'Cannot activate the sprinkler while the sensor is offline. Please ensure the sensor is online and try again.',
-          ),
-          actions: [
-            ElevatedButton(
-              onPressed: () => Navigator.pop(ctx),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.red,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              child: const Text('OK', style: TextStyle(color: Colors.white)),
-            ),
-          ],
-        ),
+    try {
+      await handleManualSprinklerAction(
+        context,
+        isOn: isOn,
+        sensorOnline: _sensorStatus == 'Sensor Online',
+        dryingElapsed: widget.sprinklerController?.activeDryingElapsed,
+        activationError: LiveSensorService.manualSprinklerActivationError,
+        isStillCurrent: () => mounted && sprinklerNotifier.value == isOn,
+        onToggle: _toggleSprinkler,
       );
+    } finally {
       _isSprinklerDialogOpen = false;
-      return;
     }
-
-    final confirmed = await confirmManualSprinklerChange(
-      context,
-      turnOn: !isOn,
-      dryingElapsed: widget.sprinklerController?.activeDryingElapsed,
-    );
-
-    _isSprinklerDialogOpen = false;
-    if (!mounted || !confirmed || sprinklerNotifier.value != isOn) return;
-    await _toggleSprinkler(!isOn);
   }
 
   // ── Custom range picker ─────────────────────────────────────────────────────
@@ -1784,103 +1733,88 @@ double? _holdTemp;      // average reading of the held hour
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return SingleChildScrollView(
-      physics: const AlwaysScrollableScrollPhysics(),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(padding: const EdgeInsets.all(16), child: AppTopBar()),
-          const SizedBox(height: 5),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+    return RefreshIndicator(
+      onRefresh: _refresh,
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 720),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _buildTitle(),
-                const SizedBox(height: 16),
-                CustomTabBar(
-                  selectedIndex: _selectedTab,
-                  tabs: const ['Temperature', 'Humidity'],
-                  onTabSelected: (index) {
-                    setState(() => _selectedTab = index);
-                    if (index == 1) widget.onSwitchToHumidity?.call();
-                  },
-                ),
-                const SizedBox(height: 16),
-                _buildReadingsHeader(isDark),
-                const SizedBox(height: 12),
-                _buildStatusCard(isDark),
-                const SizedBox(height: 12),
-                _buildTimeRangeSelector(isDark),
-                if (_selectedTimeRange == 3 &&
-                    _customStart != null &&
-                    _customEnd != null) ...[
-                  const SizedBox(height: 8),
-                  _buildCustomRangeBanner(),
+                if (!widget.embeddedInHub) ...[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 8, 12, 0),
+                    child: AppTopBar(title: 'Monitoring'),
+                  ),
                 ],
-                const SizedBox(height: 16),
-                _buildChart(isDark),
-                const SizedBox(height: 16),
-                _buildTemperatureReview(isDark),
-                const SizedBox(height: 24),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _buildTitle(),
+                      const SizedBox(height: 16),
+                      if (!widget.embeddedInHub) ...[
+                        CustomTabBar(
+                          selectedIndex: _selectedTab,
+                          tabs: const ['Temperature', 'Humidity'],
+                          onTabSelected: (index) {
+                            setState(() => _selectedTab = index);
+                            if (index == 1) widget.onSwitchToHumidity?.call();
+                          },
+                        ),
+                        const SizedBox(height: 16),
+                      ],
+                      const PrismSectionHeader(
+                        title: 'Current readings',
+                        subtitle: 'Live pig surface temperature',
+                      ),
+                      const SizedBox(height: 12),
+                      _buildStatusCard(isDark),
+                      const SizedBox(height: 12),
+                      SprinklerControlCard(
+                        controller: widget.sprinklerController,
+                        desiredState: sprinklerNotifier,
+                        loading: _isSprinklerLoading,
+                        activatedAt: _sprinklerActivatedAt,
+                        onPressed: _confirmSprinkler,
+                      ),
+                      const SizedBox(height: 20),
+                      const PrismSectionHeader(
+                        title: 'History',
+                        subtitle:
+                            'Chart and summary for the selected time period',
+                      ),
+                      const SizedBox(height: 12),
+                      _buildTimeRangeSelector(isDark),
+                      if (_selectedTimeRange == 3 &&
+                          _customStart != null &&
+                          _customEnd != null) ...[
+                        const SizedBox(height: 8),
+                        _buildCustomRangeBanner(),
+                      ],
+                      const SizedBox(height: 16),
+                      _buildChart(isDark),
+                      const SizedBox(height: 16),
+                      _buildTemperatureReview(isDark),
+                      const SizedBox(height: 8),
+                    ],
+                  ),
+                ),
               ],
             ),
           ),
-        ],
+        ),
       ),
     );
   }
 
-  // "Current readings" title with the Analytics button on the right.
-  Widget _buildReadingsHeader(bool isDark) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Expanded(
-          child: Text(
-            'Current readings',
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 20,
-              fontWeight: FontWeight.bold,
-              color: isDark ? Colors.white : Colors.black87,
-            ),
-          ),
-        ),
-        TextButton(
-          onPressed: () {
-            Navigator.push(
-              context,
-              // Change AnalyticsScreen to your real class name
-              MaterialPageRoute(
-  builder: (_) =>
-      AnalyticsScreen(controller: widget.sprinklerController),
-),
-            );
-          },
-          style: TextButton.styleFrom(foregroundColor: _textPrimary(isDark)),
-          child: const Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                'Analytics',
-                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-              ),
-              SizedBox(width: 6),
-              Icon(Icons.arrow_forward, size: 18),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
   Widget _buildTitle() {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final color = isDark ? Colors.white : Colors.black;
+    final c = context.prism;
     final sensorOnline = _sensorStatus == "Sensor Online";
     final isNoInternet = _connectionStatus == "No Connection";
-    final sensorColor = sensorOnline ? Colors.green : Colors.red;
     // When there's no internet at all, the ESP32 might be perfectly fine —
     // we simply have no way to check it. Saying "Sensor Offline" in that
     // case wrongly implies the device itself is broken. Show the same
@@ -1889,299 +1823,218 @@ double? _holdTemp;      // average reading of the held hour
     final sensorLabel = isNoInternet
         ? "No Internet"
         : (sensorOnline ? "Sensor Online" : "Sensor Offline");
+    final sensorTone = isNoInternet
+        ? StatusTone.warning
+        : (sensorOnline ? StatusTone.success : StatusTone.danger);
+
+    final statusBadges = Wrap(
+      spacing: 8,
+      runSpacing: 6,
+      children: [
+        _buildConnectionBadge(),
+        StatusPill(
+          label: sensorLabel,
+          tone: sensorTone,
+          icon: sensorOnline ? Icons.sensors : Icons.sensors_off,
+          dense: true,
+        ),
+      ],
+    );
+
+    // The hub's segmented control already names the live section, so keep
+    // only the connection and sensor-status badges here.
+    if (widget.embeddedInHub) return statusBadges;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
           children: [
-            Icon(Icons.thermostat, size: 32, color: color),
-            const SizedBox(width: 12),
-            Text(
-              'Temperature',
-              style: TextStyle(
-                fontSize: 24,
-                fontWeight: FontWeight.w900,
-                color: color,
+            Icon(Icons.thermostat, size: 30, color: c.pigTemp),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Temperature',
+                style: PrismText.pageTitle.copyWith(color: c.textPrimary),
+              ),
+            ),
+            // Standalone Monitoring keeps its Report shortcut; the hub shows
+            // Reports as a separate destination instead.
+            Tooltip(
+              message: 'Open the pig surface temperature report',
+              child: TextButton.icon(
+                onPressed: _openTemperatureReport,
+                style: TextButton.styleFrom(
+                  foregroundColor: c.pigTemp,
+                  minimumSize: const Size(0, 40),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  visualDensity: VisualDensity.compact,
+                ),
+                icon: const Icon(Icons.summarize_outlined, size: 18),
+                label: const Text(
+                  'Report',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                ),
               ),
             ),
           ],
         ),
         const SizedBox(height: 8),
-        Row(
-          children: [
-            _buildConnectionBadge(),
-            const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: sensorColor.withValues(alpha: 0.15),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: sensorColor, width: 1),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    sensorOnline ? Icons.sensors : Icons.sensors_off,
-                    size: 12,
-                    color: sensorColor,
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    sensorLabel,
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: sensorColor,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
+        statusBadges,
       ],
     );
   }
 
   Widget _buildStatusCard(bool isDark) {
-    final currentLabel = _currentTemp != null
+    final c = context.prism;
+    final hasReading = _currentTemp != null;
+    final preferredRange = monitoringPreferredRangeText(
+      MonitoringThresholds.pigTempLow,
+      MonitoringThresholds.pigTempHigh,
+      '°C',
+    );
+    final severity = hasReading
+        ? monitoringSeverityFor(
+            _currentTemp!,
+            low: MonitoringThresholds.pigTempLow,
+            high: MonitoringThresholds.pigTempHigh,
+            elevatedMargin: 1.0,
+            criticalMargin: 2.0,
+          )
+        : MonitoringSeverity.normal;
+    final statusLabel = hasReading ? monitoringSeverityLabel(severity) : '';
+    final pigHint = !hasReading
+        ? ''
+        : switch (severity) {
+            MonitoringSeverity.normal => '',
+            MonitoringSeverity.low =>
+              'Low — below the preferred range ($preferredRange). Keep the pig warm and check the sensor.',
+            MonitoringSeverity.elevated =>
+              'Elevated — above the preferred range ($preferredRange). Check ventilation and cooling.',
+            MonitoringSeverity.critical =>
+              _currentTemp! > MonitoringThresholds.pigTempHigh
+                  ? 'Critical — far above the preferred range ($preferredRange). Cool the pig now and check ventilation.'
+                  : 'Critical — far below the preferred range ($preferredRange). Keep the pig warm now and check the sensor.',
+          };
+    final statusTone = hasReading
+        ? switch (severity) {
+            MonitoringSeverity.normal => StatusTone.success,
+            MonitoringSeverity.low => StatusTone.info,
+            MonitoringSeverity.elevated => StatusTone.warning,
+            MonitoringSeverity.critical => StatusTone.danger,
+          }
+        : StatusTone.neutral;
+    final currentLabel = hasReading
         ? '${_currentTemp!.toStringAsFixed(1)}°C'
         : '--';
+    final cardStatus = _isLoading
+        ? null
+        : (hasReading
+              ? (statusLabel.isEmpty ? 'Live' : statusLabel)
+              : 'No reading');
 
-    final statusColor = _tempStatusColor();
+    final pigFg = c.toneFg(statusTone);
 
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-      decoration: _bentoCard(isDark),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // Sensor label, same style as the Humidity screen's live card.
-              Row(
-                children: [
-                  const Icon(
-                    Icons.thermostat_outlined,
-                    size: 14,
-                    color: Colors.orange,
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    'Pig Body Temperature',
-                    style: TextStyle(
-                      color: _textSecondary(isDark),
-                      fontSize: 12,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 4),
-              Text(
-                _tempStatus,
-                style: TextStyle(
-                  color: statusColor,
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              const SizedBox(height: 4),
-              _isLoading
-                  ? const CircularProgressIndicator()
-                  : Text(
-                      currentLabel,
-                      style: TextStyle(
-                        fontSize: 40,
-                        fontWeight: FontWeight.bold,
-                        color: _currentTemp == null
-                            ? _textPrimary(isDark)
-                            : statusColor,
-                      ),
-                    ),
-            ],
+    // Reading cards only show readings. Freshness, guidance and the sprinkler
+    // action live in their own rows so nothing crowds the measured values.
+    final pigCard = SensorReadingCard(
+      horizontal: true,
+      label: 'Pig Surface Temperature',
+      value: currentLabel,
+      icon: Icons.thermostat_outlined,
+      accent: c.pigTemp,
+      statusLabel: cardStatus,
+      statusTone: statusTone,
+      footer: 'Preferred $preferredRange',
+      loading: _isLoading,
+      muted: !hasReading,
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        pigCard,
+        const SizedBox(height: 6),
+        Padding(
+          padding: const EdgeInsets.only(left: 4),
+          child: LastUpdatedText(
+            timestamp: _lastUpdated,
+            showDate: true,
+            emptyLabel: hasReading
+                ? 'Reading time unavailable'
+                : 'Waiting for reading',
+            style: PrismText.caption.copyWith(color: c.textMuted),
           ),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Text(
-                '${DateTime.now().day}-${DateTime.now().month}-${DateTime.now().year}',
-                style: TextStyle(color: _textSecondary(isDark), fontSize: 13),
-              ),
-              const SizedBox(height: 10),
-              ValueListenableBuilder<bool>(
-                valueListenable: sprinklerNotifier,
-                builder: (context, isActive, _) => GestureDetector(
-                  onTap: _isSprinklerLoading ? null : _confirmSprinkler,
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 200),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 18,
-                      vertical: 10,
-                    ),
-                    decoration: BoxDecoration(
-                      color: _isSprinklerLoading
-                          ? Colors.grey.shade400
-                          : isActive
-                          ? Colors.green
-                          : const Color(0xFFD32F2F),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: _isSprinklerLoading
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                isActive ? Icons.check_circle : Icons.shower,
-                                color: Colors.white,
-                                size: 18,
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                isActive ? 'Active' : 'Activate',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 14,
-                                ),
-                              ),
-                            ],
-                          ),
-                  ),
-                ),
-              ),
-            ],
+        ),
+        if (hasReading && severity != MonitoringSeverity.normal)
+          PrismGuidanceRow(
+            icon: Icons.info_outline_rounded,
+            color: pigFg,
+            text: pigHint,
           ),
-        ],
-      ),
+        if (hasReading && severity == MonitoringSeverity.normal)
+          PrismGuidanceRow(
+            icon: Icons.check_circle_outline_rounded,
+            color: c.toneFg(StatusTone.success),
+            text:
+                'Pig surface temperature is within its preferred range ($preferredRange).',
+          ),
+      ],
     );
   }
 
   Widget _buildTimeRangeSelector(bool isDark) {
-    return Row(
-      children: List.generate(kTimeRanges.length, (index) {
-        final isSelected = _selectedTimeRange == index;
-        final isCustom = index == 3;
-        return Expanded(
-          child: GestureDetector(
-            onTap: () async {
-              // Clear stale stats immediately on tap so the Temperature
-              // Review never shows values from the previous range while
-              // the new range's data is loading.
-              setState(() {
-                _selectedTimeRange = index;
-                _clearStatsForRangeSwitch();
-              });
-              if (isCustom) {
-                await _showCustomRangePicker();
-              } else if (index == 2) {
-                unawaited(_syncToday());
-              } else {
-                _loadMinuteChartForRange(index);
-              }
-            },
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 200),
-              margin: EdgeInsets.only(
-                right: index < kTimeRanges.length - 1 ? 6 : 0,
-              ),
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              decoration: BoxDecoration(
-                color: isSelected ? const Color(0xFFE8622A) : _cardBg(isDark),
-                border: Border.all(
-                  color: isCustom && !isSelected
-                      ? const Color(0xFFE8622A).withValues(alpha: 0.5)
-                      : isSelected
-                      ? const Color(0xFFE8622A)
-                      : _dividerColor(isDark),
-                ),
-                borderRadius: BorderRadius.circular(20),
-                boxShadow: isSelected
-                    ? [
-                        BoxShadow(
-                          color: const Color(0xFFE8622A).withValues(alpha: 0.3),
-                          blurRadius: 8,
-                          offset: const Offset(0, 3),
-                        ),
-                      ]
-                    : [],
-              ),
-              alignment: Alignment.center,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (isCustom) ...[
-                    Icon(
-                      Icons.date_range_outlined,
-                      size: 11,
-                      color: isSelected
-                          ? Colors.white
-                          : const Color(0xFFE8622A),
-                    ),
-                    const SizedBox(width: 3),
-                  ],
-                  Text(
-                    kTimeRanges[index],
-                    style: TextStyle(
-                      color: isSelected
-                          ? Colors.white
-                          : isCustom
-                          ? const Color(0xFFE8622A)
-                          : _textSecondary(isDark),
-                      fontSize: 11,
-                      fontWeight: isSelected
-                          ? FontWeight.bold
-                          : FontWeight.normal,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      }),
+    return PrismSegmentedTabs(
+      tabs: kTimeRanges,
+      selectedIndex: _kTempRangeOrder.indexOf(_selectedTimeRange),
+      onTabSelected: (displayIndex) async {
+        final index = _kTempRangeOrder[displayIndex];
+        // Clear stale stats immediately on tap so the Temperature Review
+        // never shows values from the previous range while the new range's
+        // data is loading.
+        setState(() {
+          _selectedTimeRange = index;
+          _clearStatsForRangeSwitch();
+        });
+        if (index == 3) {
+          await _showCustomRangePicker();
+        } else if (index == 2) {
+          unawaited(_syncToday());
+        } else {
+          _loadMinuteChartForRange(index);
+        }
+      },
     );
   }
 
   Widget _buildCustomRangeBanner() {
+    final c = context.prism;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: const Color(0xFFE8622A).withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(
-          color: const Color(0xFFE8622A).withValues(alpha: 0.25),
-        ),
+        color: c.info.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: c.info.withValues(alpha: 0.30)),
       ),
       child: Row(
         children: [
-          const Icon(Icons.schedule, size: 14, color: Color(0xFFE8622A)),
+          Icon(Icons.schedule, size: 16, color: c.info),
           const SizedBox(width: 6),
           Expanded(
             child: Text(
               '${_formatDateTime(_customStart!)}  →  ${_formatDateTime(_customEnd!)}',
-              style: const TextStyle(
-                fontSize: 11,
-                color: Color(0xFFE8622A),
-                fontWeight: FontWeight.w500,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: c.info,
+                fontWeight: FontWeight.w600,
               ),
             ),
           ),
-          GestureDetector(
-            onTap: () {
+          IconButton(
+            tooltip: 'Clear custom range',
+            visualDensity: VisualDensity.compact,
+            onPressed: () {
               setState(() {
                 _customStart = null;
                 _customEnd = null;
@@ -2189,7 +2042,7 @@ double? _holdTemp;      // average reading of the held hour
                 _clearStatsForRangeSwitch();
               });
             },
-            child: const Icon(Icons.close, size: 14, color: Color(0xFFE8622A)),
+            icon: Icon(Icons.close, size: 18, color: c.info),
           ),
         ],
       ),
@@ -2222,7 +2075,7 @@ double? _holdTemp;      // average reading of the held hour
     });
   }
 
-    void _holdAt(double dx, double width, double spanHours) {
+  void _holdAt(double dx, double width, double spanHours) {
     final data = _activeChartData;
     if (data.isEmpty) return;
     final plotW = width - _kFitLeftPad - _kChartRightPad;
@@ -2246,7 +2099,6 @@ double? _holdTemp;      // average reading of the held hour
       _holdTemp = null;
     });
   }
-
 
   Widget _buildChart(bool isDark) {
     final bool isTodayTab = _selectedTimeRange == 2;
@@ -2276,35 +2128,64 @@ double? _holdTemp;      // average reading of the held hour
     if (isBusy) {
       chartBody = const Center(child: CircularProgressIndicator());
     } else if (_activeChartData.isEmpty) {
-      chartBody = Center(
-        child: Text(
-          _selectedTimeRange == 2
-              ? "Waiting for live readings..."
-              : _rangeLoadFailed
-              ? "Could not load data. Tap the range again to retry."
-              : _rangeHasGaps
-              ? "Hourly history unavailable for this range."
-              : "No data for selected range",
-          style: TextStyle(color: _textSecondary(isDark)),
-        ),
+      chartBody = PrismEmptyState(
+        icon: _selectedTimeRange == 2
+            ? Icons.sensors
+            : (_rangeLoadFailed ? Icons.cloud_off : Icons.bar_chart),
+        title: _selectedTimeRange == 2
+            ? 'Waiting for live readings…'
+            : _rangeLoadFailed
+            ? 'Could not load this range'
+            : _rangeHasGaps
+            ? 'Hourly history unavailable'
+            : 'No data for this range',
+        message: _selectedTimeRange == 2
+            ? 'Readings will appear here as soon as they arrive.'
+            : _rangeLoadFailed
+            ? 'Check your connection, then try loading this range again.'
+            : null,
+        actionLabel: _selectedTimeRange != 2 && _rangeLoadFailed
+            ? 'Retry'
+            : null,
+        onAction: _selectedTimeRange != 2 && _rangeLoadFailed
+            ? () => _loadMinuteChartForRange(_selectedTimeRange)
+            : null,
       );
     } else if (isTodayTab && _fitTodayToDay) {
       // Preserve the full midnight-to-midnight timeline, including gaps.
-      chartBody = ClipRect(
-        child: RepaintBoundary(
-          child: CustomPaint(
-            painter: _TemperatureChartPainter(
-              data: List.from(_activeChartData),
-              isDark: isDark,
-              yMinV: _zoomAxis ? 30 : 0,
-              yMaxV: _zoomAxis ? 42 : 50,
-              xDomainMin: 0,
-              xDomainMax: 24,
-              fitMode: true,
-              gapHours: _kTodayGapHours,
-              gapBlankHours: double.infinity,
+      chartBody = LayoutBuilder(
+        builder: (context, c) => GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapUp: (d) => _holdAt(d.localPosition.dx, c.maxWidth, 24),
+          onDoubleTap: _endHold,
+          onHorizontalDragStart: (d) =>
+              _holdAt(d.localPosition.dx, c.maxWidth, 24),
+          onHorizontalDragUpdate: (d) =>
+              _holdAt(d.localPosition.dx, c.maxWidth, 24),
+          onLongPressStart: (d) => _holdAt(d.localPosition.dx, c.maxWidth, 24),
+          onLongPressMoveUpdate: (d) =>
+              _holdAt(d.localPosition.dx, c.maxWidth, 24),
+          onLongPressEnd: (_) => _endHold(),
+          onLongPressCancel: _endHold,
+          child: ClipRect(
+            child: RepaintBoundary(
+              child: CustomPaint(
+                painter: _TemperatureChartPainter(
+                  data: List.from(_activeChartData),
+                  isDark: isDark,
+                  yMinV: _zoomAxis ? 30 : 0,
+                  yMaxV: _zoomAxis ? 42 : 50,
+                  xDomainMin: 0,
+                  xDomainMax: 24,
+                  fitMode: true,
+                  holdX: _holdX,
+                  holdTemp: _holdTemp,
+                  gapHours: _kTodayGapHours,
+                  gapBlankHours: double.infinity,
+                ),
+                child: const SizedBox(height: 320, width: double.infinity),
+              ),
             ),
-            child: const SizedBox(height: 320, width: double.infinity),
           ),
         ),
       );
@@ -2371,13 +2252,20 @@ double? _holdTemp;      // average reading of the held hour
       final chartEnd = chartRange!.end.isAfter(nowCap)
           ? nowCap
           : chartRange.end;
-      final spanHours = chartEnd.difference(chartRange.start).inSeconds / 3600.0;
+      final spanHours =
+          chartEnd.difference(chartRange.start).inSeconds / 3600.0;
 
       if (isFitTab) {
         // Whole range on one screen. Hold the graph to see an hour.
         chartBody = LayoutBuilder(
           builder: (context, c) => GestureDetector(
             behavior: HitTestBehavior.opaque,
+            onTapUp: (d) => _holdAt(d.localPosition.dx, c.maxWidth, spanHours),
+            onDoubleTap: _endHold,
+            onHorizontalDragStart: (d) =>
+                _holdAt(d.localPosition.dx, c.maxWidth, spanHours),
+            onHorizontalDragUpdate: (d) =>
+                _holdAt(d.localPosition.dx, c.maxWidth, spanHours),
             onLongPressStart: (d) =>
                 _holdAt(d.localPosition.dx, c.maxWidth, spanHours),
             onLongPressMoveUpdate: (d) =>
@@ -2463,105 +2351,145 @@ double? _holdTemp;      // average reading of the held hour
       );
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Container(
-          decoration: _bentoCard(isDark, accentColor: const Color(0xFFE8622A)),
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+    final c = context.prism;
+    return PrismCard(
+      accent: c.pigTemp,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
             children: [
-              // Graph title, same style as the graphs on the Humidity screen.
-              Row(
-                children: [
-                  Icon(
-                    Icons.thermostat_outlined,
-                    color: isDark
-                        ? const Color(0xFFFF8A50)
-                        : const Color(0xFFE8622A),
-                    size: 16,
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      'Body Temperature (°C)',
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: _textPrimary(isDark),
-                      ),
-                    ),
-                  ),
-                  if ((isTodayTab || isFitTab) &&
-                      !isBusy &&
-                      _activeChartData.isNotEmpty) ...[
-                    const SizedBox(width: 8),
-                    GestureDetector(
-                      onTap: () => setState(() => _zoomAxis = !_zoomAxis),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _zoomAxis
-                              ? const Color(0xFFE8622A).withValues(alpha: 0.12)
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: _zoomAxis
-                                ? const Color(0xFFE8622A)
-                                : _dividerColor(isDark),
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              _zoomAxis ? Icons.zoom_out : Icons.zoom_in,
-                              size: 14,
-                              color: _zoomAxis
-                                  ? const Color(0xFFE8622A)
-                                  : _textSecondary(isDark),
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              _zoomAxis ? 'Zoom out axis' : 'Zoom axis',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: _zoomAxis
-                                    ? const Color(0xFFE8622A)
-                                    : _textSecondary(isDark),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
+              Container(
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: c.pigTemp.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Icon(
+                  Icons.thermostat_outlined,
+                  color: c.pigTemp,
+                  size: 18,
+                ),
               ),
-              if (isTodayTab)
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: FilterChip(
-                    label: const Text('12 AM–12 AM', style: TextStyle(fontSize: 11)),
-                    avatar: const Icon(Icons.fit_screen, size: 16),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Pig Surface Temperature (°C)',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: PrismText.cardTitle.copyWith(color: c.textPrimary),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Container(
+                width: 10,
+                height: 10,
+                decoration: BoxDecoration(
+                  color: c.pigTemp.withValues(alpha: 0.35),
+                  borderRadius: BorderRadius.circular(3),
+                  border: Border.all(color: c.pigTemp.withValues(alpha: 0.7)),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Preferred range ${monitoringPreferredRangeText(MonitoringThresholds.pigTempLow, MonitoringThresholds.pigTempHigh, '°C')}',
+                  style: PrismText.bodySmall.copyWith(
+                    color: c.textSecondary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if ((isTodayTab || isFitTab) &&
+              !isBusy &&
+              _activeChartData.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                FilterChip(
+                  label: Text(
+                    _zoomAxis ? 'Show full range' : 'Focus 30–42 °C',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  selectedColor: c.infoContainer,
+                  checkmarkColor: c.info,
+                  avatar: Icon(
+                    _zoomAxis ? Icons.zoom_out : Icons.zoom_in,
+                    size: 16,
+                    color: _zoomAxis ? c.info : c.textSecondary,
+                  ),
+                  selected: _zoomAxis,
+                  onSelected: (_) => setState(() => _zoomAxis = !_zoomAxis),
+                ),
+                if (isTodayTab)
+                  FilterChip(
+                    label: const Text(
+                      'Show full day',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    selectedColor: c.infoContainer,
+                    checkmarkColor: c.info,
+                    avatar: Icon(
+                      Icons.fit_screen,
+                      size: 16,
+                      color: _fitTodayToDay ? c.info : c.textSecondary,
+                    ),
                     selected: _fitTodayToDay,
                     onSelected: (selected) => setState(() {
                       _fitTodayToDay = selected;
                       _hasScrolledChartToNow = false;
                     }),
                   ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 8),
+          SizedBox(height: 320, width: double.infinity, child: chartBody),
+          if (!isBusy && _activeChartData.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Icon(
+                    Icons.touch_app_outlined,
+                    size: 15,
+                    color: c.textMuted,
+                  ),
                 ),
-              const SizedBox(height: 8),
-              SizedBox(height: 320, width: double.infinity, child: chartBody),
-            ],
-          ),
-        ),
-      ],
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    isTodayTab && !_fitTodayToDay
+                        ? 'Swipe left or right to scroll through the day. '
+                              'Tap or drag on the chart to inspect a reading; '
+                              'double-tap to clear.'
+                        : 'Tap or drag on the chart to inspect a reading; '
+                              'double-tap to clear.',
+                    style: PrismText.caption.copyWith(color: c.textMuted),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -2578,13 +2506,12 @@ double? _holdTemp;      // average reading of the held hour
     const double topPadding = 8;
     const double bottomPadding = 44;
     const double chartHeight = 320 - topPadding - bottomPadding;
-    final steps = [
-      for (double v = yMin; v <= yMax + 1e-9; v += yStep) v,
-    ];
+    final c = context.prism;
+    final steps = [for (double v = yMin; v <= yMax + 1e-9; v += yStep) v];
     final labelStyle = TextStyle(
-      color: isDark ? Colors.white54 : Colors.grey.shade500,
-      fontSize: 10,
-      fontWeight: FontWeight.w500,
+      color: c.textSecondary,
+      fontSize: 12,
+      fontWeight: FontWeight.w600,
     );
     return IgnorePointer(
       child: Stack(
@@ -2594,13 +2521,12 @@ double? _holdTemp;      // average reading of the held hour
               chartHeight -
               ((v - yMin) / (yMax - yMin)) * chartHeight;
           return Positioned(
-            top: v == yMin ? y - 18 : y - 8,
+            top: v == yMin ? y - 20 : y - 9,
             left: 0,
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
               decoration: BoxDecoration(
-                color: (isDark ? const Color(0xFF1E1E1E) : Colors.white)
-                    .withValues(alpha: 0.85),
+                color: c.surface.withValues(alpha: 0.88),
                 borderRadius: BorderRadius.circular(4),
               ),
               child: Text('${v.round()}°C', style: labelStyle),
@@ -2611,7 +2537,26 @@ double? _holdTemp;      // average reading of the held hour
     );
   }
 
+  Color _temperatureStatusColor(double? value) {
+    final c = context.prism;
+    if (value == null) return c.textMuted;
+    final tone = switch (monitoringSeverityFor(
+      value,
+      low: MonitoringThresholds.pigTempLow,
+      high: MonitoringThresholds.pigTempHigh,
+      elevatedMargin: 1.0,
+      criticalMargin: 2.0,
+    )) {
+      MonitoringSeverity.normal => StatusTone.success,
+      MonitoringSeverity.low => StatusTone.info,
+      MonitoringSeverity.elevated => StatusTone.warning,
+      MonitoringSeverity.critical => StatusTone.danger,
+    };
+    return c.toneFg(tone);
+  }
+
   Widget _buildTemperatureReview(bool isDark) {
+    final c = context.prism;
     final avgLabel = _activeDisplayAvg != null
         ? '${_activeDisplayAvg!.toStringAsFixed(1)}°C'
         : '--';
@@ -2622,14 +2567,8 @@ double? _holdTemp;      // average reading of the held hour
         ? '${_activeDisplayMax!.toStringAsFixed(1)}°C'
         : '--';
 
-    // Same header style as the Temperature Review on the Humidity screen.
-    final reviewIconColor = isDark
-        ? const Color(0xFFFF8A50)
-        : const Color(0xFFE8622A);
-
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: _bentoCard(isDark, accentColor: const Color(0xFFE8622A)),
+    return PrismCard(
+      accent: c.pigTemp,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -2638,22 +2577,32 @@ double? _holdTemp;      // average reading of the held hour
               Container(
                 padding: const EdgeInsets.all(6),
                 decoration: BoxDecoration(
-                  color: reviewIconColor.withValues(alpha: 0.12),
+                  color: c.pigTemp.withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Icon(
                   Icons.thermostat_outlined,
-                  color: reviewIconColor,
+                  color: c.pigTemp,
                   size: 18,
                 ),
               ),
               const SizedBox(width: 8),
-              Text(
-                'Temperature Review',
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 15,
-                  color: _textPrimary(isDark),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Pig Surface Temperature',
+                      style: PrismText.cardTitle.copyWith(color: c.textPrimary),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Summary for the selected period',
+                      style: PrismText.bodySmall.copyWith(
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -2662,27 +2611,27 @@ double? _holdTemp;      // average reading of the held hour
           IntrinsicHeight(
             child: Row(
               children: [
-                _buildReviewStat(
-                  'Average',
-                  avgLabel,
-                  const Color(0xFFE8622A),
-                  isDark,
-                ),
-                VerticalDivider(color: _dividerColor(isDark), thickness: 1),
+                _buildReviewStat('Average', avgLabel, c.info, isDark),
+                VerticalDivider(color: c.border, thickness: 1),
                 _buildReviewStat(
                   'Lowest',
                   minLabel,
-                  const Color(0xFF1B3A4B),
+                  _temperatureStatusColor(_activeDisplayMin),
                   isDark,
                 ),
-                VerticalDivider(color: _dividerColor(isDark), thickness: 1),
-                _buildReviewStat('Highest', maxLabel, Colors.red, isDark),
+                VerticalDivider(color: c.border, thickness: 1),
+                _buildReviewStat(
+                  'Highest',
+                  maxLabel,
+                  _temperatureStatusColor(_activeDisplayMax),
+                  isDark,
+                ),
               ],
             ),
           ),
           const SizedBox(height: 10),
           _buildReviewFooter(
-            'Pig Body Temperature',
+            'Pig Surface Temperature',
             _selectedTimeRange == 2 ? _statCount : _rangeStatCount,
             isDark,
           ),
@@ -2691,7 +2640,7 @@ double? _holdTemp;      // average reading of the held hour
     );
   }
 
-  // e.g. "Pig Body Temperature (1,234 readings)": how many readings the
+  // e.g. "Pig surface temperature (1,234 readings)": how many readings the
   // stats above come from.
   Widget _buildReviewFooter(String sensor, int readings, bool isDark) {
     final count = readings.toString().replaceAllMapped(
@@ -2699,8 +2648,8 @@ double? _holdTemp;      // average reading of the held hour
       (_) => ',',
     );
     return Text(
-      '$sensor ($count readings)',
-      style: TextStyle(fontSize: 11, color: _textSecondary(isDark)),
+      '$sensor · $count readings',
+      style: PrismText.caption.copyWith(color: _textSecondary(isDark)),
     );
   }
 
@@ -2710,25 +2659,15 @@ double? _holdTemp;      // average reading of the held hour
     Color valueColor,
     bool isDark,
   ) {
+    final c = context.prism;
     return Expanded(
       child: Column(
         children: [
-          Text(
-            label,
-            style: TextStyle(
-              color: valueColor,
-              fontSize: 13,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
+          Text(label, style: PrismText.label.copyWith(color: c.textSecondary)),
           const SizedBox(height: 8),
           Text(
             value,
-            style: TextStyle(
-              fontSize: 22,
-              fontWeight: FontWeight.bold,
-              color: _textPrimary(isDark),
-            ),
+            style: PrismText.metricValueSmall.copyWith(color: valueColor),
           ),
         ],
       ),
@@ -2829,9 +2768,7 @@ class _CustomRangeSheetState extends State<_CustomRangeSheet> {
       firstDate: _firstAllowedDate(now),
       lastDate: now,
       builder: (ctx, child) => Theme(
-        data: Theme.of(ctx).copyWith(
-          colorScheme: const ColorScheme.light(primary: Color(0xFFE8622A)),
-        ),
+        data: Theme.of(ctx).copyWith(colorScheme: Theme.of(ctx).colorScheme),
         child: child!,
       ),
     );
@@ -2847,9 +2784,7 @@ class _CustomRangeSheetState extends State<_CustomRangeSheet> {
       builder: (ctx, child) => MediaQuery(
         data: MediaQuery.of(ctx).copyWith(alwaysUse24HourFormat: false),
         child: Theme(
-          data: Theme.of(ctx).copyWith(
-            colorScheme: const ColorScheme.light(primary: Color(0xFFE8622A)),
-          ),
+          data: Theme.of(ctx).copyWith(colorScheme: Theme.of(ctx).colorScheme),
           child: child!,
         ),
       ),
@@ -2860,10 +2795,11 @@ class _CustomRangeSheetState extends State<_CustomRangeSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.prism;
     return Container(
-      decoration: const BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
       ),
       padding: EdgeInsets.only(
         left: 24,
@@ -2880,7 +2816,7 @@ class _CustomRangeSheetState extends State<_CustomRangeSheet> {
               width: 40,
               height: 4,
               decoration: BoxDecoration(
-                color: Colors.grey.shade300,
+                color: c.border,
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
@@ -2888,33 +2824,30 @@ class _CustomRangeSheetState extends State<_CustomRangeSheet> {
           const SizedBox(height: 20),
           Row(
             children: [
-              const Icon(Icons.date_range, color: Color(0xFFE8622A), size: 20),
+              Icon(Icons.date_range, color: c.info, size: 20),
               const SizedBox(width: 8),
-              const Expanded(
+              Expanded(
                 child: Text(
-                  'Custom Date Range',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                    color: Color(0xFF1B3A4B),
+                  'Custom date range',
+                  style: PrismText.cardTitle.copyWith(
+                    fontSize: 17,
+                    color: c.textPrimary,
                   ),
                 ),
               ),
-              GestureDetector(
-                // Returning `false` tells the caller this sheet was
-                // dismissed without applying a range, so the parent
-                // can snap the selected tab back to Today.
-                onTap: () => Navigator.pop(context, false),
-                child: Icon(Icons.close, color: Colors.grey.shade400, size: 22),
+              IconButton(
+                tooltip: 'Close',
+                onPressed: () => Navigator.pop(context, false),
+                icon: Icon(Icons.close, color: c.textSecondary, size: 22),
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          const Text(
+          const SizedBox(height: 4),
+          Text(
             'Select dates within the past 31 days.',
-            style: TextStyle(fontSize: 12, color: Colors.black54),
+            style: PrismText.bodySmall.copyWith(color: c.textSecondary),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 16),
           _rowLabel('From'),
           const SizedBox(height: 8),
           Row(
@@ -2935,16 +2868,12 @@ class _CustomRangeSheetState extends State<_CustomRangeSheet> {
           const SizedBox(height: 12),
           Row(
             children: [
-              Expanded(child: Divider(color: Colors.grey.shade200)),
+              Expanded(child: Divider(color: c.border)),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Icon(
-                  Icons.arrow_downward,
-                  size: 16,
-                  color: Colors.grey.shade400,
-                ),
+                child: Icon(Icons.arrow_downward, size: 16, color: c.textMuted),
               ),
-              Expanded(child: Divider(color: Colors.grey.shade200)),
+              Expanded(child: Divider(color: c.border)),
             ],
           ),
           const SizedBox(height: 12),
@@ -2969,12 +2898,12 @@ class _CustomRangeSheetState extends State<_CustomRangeSheet> {
             const SizedBox(height: 10),
             Row(
               children: [
-                const Icon(Icons.error_outline, size: 14, color: Colors.red),
+                Icon(Icons.error_outline, size: 14, color: c.danger),
                 const SizedBox(width: 4),
                 Expanded(
                   child: Text(
                     _error!,
-                    style: const TextStyle(color: Colors.red, fontSize: 12),
+                    style: TextStyle(color: c.danger, fontSize: 12.5),
                   ),
                 ),
               ],
@@ -2984,7 +2913,7 @@ class _CustomRangeSheetState extends State<_CustomRangeSheet> {
           SizedBox(
             width: double.infinity,
             height: 48,
-            child: ElevatedButton(
+            child: FilledButton(
               onPressed: _isValid
                   ? () {
                       // Recheck if the sheet was left open across midnight.
@@ -2998,20 +2927,14 @@ class _CustomRangeSheetState extends State<_CustomRangeSheet> {
                       widget.onApply(_fullStart, _effectiveEnd);
                     }
                   : null,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFFE8622A),
-                disabledBackgroundColor: Colors.grey.shade300,
+              style: FilledButton.styleFrom(
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12),
                 ),
               ),
               child: const Text(
-                'Apply Range',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 15,
-                ),
+                'Apply range',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
               ),
             ),
           ),
@@ -3020,15 +2943,18 @@ class _CustomRangeSheetState extends State<_CustomRangeSheet> {
     );
   }
 
-  Widget _rowLabel(String text) => Text(
-    text,
-    style: TextStyle(
-      fontSize: 12,
-      fontWeight: FontWeight.w600,
-      color: Colors.grey.shade500,
-      letterSpacing: 0.5,
-    ),
-  );
+  Widget _rowLabel(String text) {
+    final c = context.prism;
+    return Text(
+      text,
+      style: TextStyle(
+        fontSize: 12.5,
+        fontWeight: FontWeight.w600,
+        color: c.textSecondary,
+        letterSpacing: 0.5,
+      ),
+    );
+  }
 }
 
 // ── Date/time chip ────────────────────────────────────────────────────────────
@@ -3046,34 +2972,38 @@ class _DateTimeChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.prism;
     return Expanded(
-      child: GestureDetector(
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          decoration: BoxDecoration(
-            color: const Color(0xFFE8622A).withValues(alpha: 0.06),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: const Color(0xFFE8622A).withValues(alpha: 0.3),
+      child: Material(
+        color: c.surfaceAlt,
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 46),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: c.border),
             ),
-          ),
-          child: Row(
-            children: [
-              Icon(icon, size: 14, color: const Color(0xFFE8622A)),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  label,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF1B3A4B),
+            child: Row(
+              children: [
+                Icon(icon, size: 16, color: c.info),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                    overflow: TextOverflow.ellipsis,
                   ),
-                  overflow: TextOverflow.ellipsis,
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -3283,8 +3213,8 @@ class _TemperatureChartPainter extends CustomPainter {
 
     if (showYAxisLabels) {
       final labelStyle = TextStyle(
-        color: isDark ? Colors.white54 : Colors.grey.shade500,
-        fontSize: 10,
+        color: isDark ? Colors.white70 : Colors.grey.shade700,
+        fontSize: 12,
       );
       for (double v = yMin; v <= yMax + 1e-9; v += yStep) {
         final tp = TextPainter(
@@ -3309,8 +3239,8 @@ class _TemperatureChartPainter extends CustomPainter {
               : Colors.grey.shade100
           ..strokeWidth = 0.8;
         final hourLabelStyle = TextStyle(
-          color: isDark ? Colors.white38 : Colors.grey.shade400,
-          fontSize: 9,
+          color: isDark ? Colors.white70 : Colors.grey.shade700,
+          fontSize: 12,
         );
         if (rangeStart == null) {
           final pxPerHourToday = chartWidth / domainSpan;
@@ -3363,7 +3293,7 @@ class _TemperatureChartPainter extends CustomPainter {
               tp.paint(canvas, Offset(labelX, topPadding + chartHeight + 2));
             }
           }
-                  } else if (fitMode && domainMax < _kHourlyMinSpanHours) {
+        } else if (fitMode && domainMax < _kHourlyMinSpanHours) {
           // New week / new month: under 6 hours, label every few minutes.
           final start = rangeStart!;
           final int stepMin = domainMax <= 0.1
@@ -3382,7 +3312,7 @@ class _TemperatureChartPainter extends CustomPainter {
             ..strokeWidth = 1;
           final dateLabelStyle = TextStyle(
             color: isDark ? Colors.white70 : Colors.grey.shade700,
-            fontSize: 9,
+            fontSize: 12,
             fontWeight: FontWeight.w600,
           );
 
@@ -3437,7 +3367,7 @@ class _TemperatureChartPainter extends CustomPainter {
             ..strokeWidth = 1;
           final dateLabelStyle = TextStyle(
             color: isDark ? Colors.white70 : Colors.grey.shade700,
-            fontSize: 9,
+            fontSize: 12,
             fontWeight: FontWeight.w600,
           );
 
@@ -3655,7 +3585,7 @@ class _TemperatureChartPainter extends CustomPainter {
     // Draw a time label below EVERY recent 10-second reading.
     final readingLabelStyle = TextStyle(
       color: isDark ? Colors.white54 : Colors.grey.shade500,
-      fontSize: 9,
+      fontSize: 12,
     );
 
     if (dots > 0) {

@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:prism_app/features/dashboard/presentation/pages/Dashboard_Screen.dart';
 import 'package:prism_app/features/monitoring/data/today_readings_store.dart';
 
-// Today's highest pig body temperature and humidity, kept in one shared
+// Today's highest pig surface temperature and air humidity, kept in one shared
 // document (sensor_memory/today_max) together with how far through today's
 // sensor_readings_seconds it has been counted. Every phone continues from
 // that point, so each reading is downloaded for this once in total instead
@@ -67,8 +67,12 @@ class TodayMaxService {
       final double storedHum = sameDay
           ? (d!['humMax'] as num?)?.toDouble() ?? 0
           : 0;
+      final double storedAir = sameDay
+          ? (d!['airTempMax'] as num?)?.toDouble() ?? 0
+          : 0;
       double tempMax = storedTemp;
       double humMax = storedHum;
+      double airMax = storedAir;
 
       // Only readings that no phone has counted yet.
       final from = docCursor ?? beforeMidnight;
@@ -93,6 +97,16 @@ class TodayMaxService {
               h > humMax) {
             humMax = h;
           }
+
+          final a = (r.data['ambientTemp'] as num?)?.toDouble();
+          if (r.data['ambientTempValid'] != false &&
+              a != null &&
+              a.isFinite &&
+              a > -40 &&
+              a < 80 &&
+              a > airMax) {
+            airMax = a;
+          }
         }
         final cursor = readings.last.ts;
 
@@ -103,22 +117,24 @@ class TodayMaxService {
             !sameDay ||
             tempMax > storedTemp ||
             humMax > storedHum ||
+            airMax > storedAir ||
             docCursor == null ||
             cursor.difference(docCursor).inMinutes >= 60;
 
         if (needsWrite) {
-          (tempMax, humMax) = await _mergeIntoDoc(
+          (tempMax, humMax, airMax) = await _mergeIntoDoc(
             todayKey,
             docCursor,
             cursor,
             tempMax,
             humMax,
+            airMax,
           );
         }
       }
 
       AccountCachePolicy.checkSession(uid);
-      _apply(todayKey, tempMax, humMax);
+      _apply(todayKey, tempMax, humMax, airMax);
     } catch (e) {
       // Try again on the next call instead of waiting the full interval.
       _lastSyncAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -131,18 +147,19 @@ class TodayMaxService {
   // Another phone may have counted further in the meantime, so merge with
   // whatever is stored now instead of overwriting it. Returns the merged
   // maximums.
-  static Future<(double, double)> _mergeIntoDoc(
+  static Future<(double, double, double)> _mergeIntoDoc(
     String todayKey,
     DateTime? docCursor,
     DateTime cursor,
     double tempMax,
     double humMax,
+    double airMax,
   ) {
     return FirebaseFirestore.instance.runTransaction((tx) async {
       final cur = (await tx.get(_doc)).data();
       final curSameDay = cur?['date'] == todayKey;
       // The day rolled over while this sync was running.
-      if (!curSameDay && docCursor != null) return (tempMax, humMax);
+      if (!curSameDay && docCursor != null) return (tempMax, humMax, airMax);
 
       final curCursor = curSameDay
           ? (cur!['scannedUpTo'] as Timestamp?)?.toDate()
@@ -153,24 +170,34 @@ class TodayMaxService {
       final curHum = curSameDay
           ? (cur!['humMax'] as num?)?.toDouble() ?? 0
           : 0.0;
+      final curAir = curSameDay
+          ? (cur!['airTempMax'] as num?)?.toDouble() ?? 0
+          : 0.0;
 
       final mergedTemp = curTemp > tempMax ? curTemp : tempMax;
       final mergedHum = curHum > humMax ? curHum : humMax;
+      final mergedAir = curAir > airMax ? curAir : airMax;
 
       tx.set(_doc, {
         'date': todayKey,
         'tempMax': mergedTemp,
         'humMax': mergedHum,
+        'airTempMax': mergedAir,
         'scannedUpTo': Timestamp.fromDate(
           curCursor != null && curCursor.isAfter(cursor) ? curCursor : cursor,
         ),
         'updatedAt': FieldValue.serverTimestamp(),
       });
-      return (mergedTemp, mergedHum);
+      return (mergedTemp, mergedHum, mergedAir);
     });
   }
 
-  static void _apply(String todayKey, double tempMax, double humMax) {
+  static void _apply(
+    String todayKey,
+    double tempMax,
+    double humMax,
+    double airMax,
+  ) {
     SensorMemory.resetIfNewDay();
     // First result of the day replaces whatever was stored before (it may
     // be stale or come from another source). After that the max only goes
@@ -189,6 +216,12 @@ class TodayMaxService {
                    : humMax > SensorMemory.lastHumidityMaxToday) {
       SensorMemory.lastHumidityMaxDate = todayKey;
       SensorMemory.setHumidityMaxToday(humMax);
+      changed = true;
+    }
+    if (firstToday ? airMax != SensorMemory.lastAirTempMaxToday
+                   : airMax > SensorMemory.lastAirTempMaxToday) {
+      SensorMemory.lastAirTempMaxDate = todayKey;
+      SensorMemory.setAirTempMaxToday(airMax);
       changed = true;
     }
     if (changed) SensorMemory.save();

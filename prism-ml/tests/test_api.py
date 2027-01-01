@@ -23,11 +23,17 @@ class FakeSnap:
 
 
 class FakeDocRef:
-    def __init__(self, data):
-        self.data = data
+    def __init__(self, data, store=None, name=None, doc_id=None):
+        self.data, self.store, self.name, self.doc_id = data, store, name, doc_id
 
     def get(self):
         return FakeSnap(self.data)
+
+    def set(self, data):
+        if self.store is not None:
+            payload = dict(data)
+            self.store.single[(self.name, self.doc_id)] = payload
+            self.store.writes.append((self.name, self.doc_id, payload))
 
 
 class FakeQuery:
@@ -55,12 +61,12 @@ class FakeQuery:
 
 class FakeCollection(FakeQuery):
     def document(self, doc_id):
-        return FakeDocRef(self.store.single.get((self.name, doc_id)))
+        return FakeDocRef(self.store.single.get((self.name, doc_id)), self.store, self.name, doc_id)
 
 
 class FakeClient:
     def __init__(self):
-        self.docs, self.single, self.reads = {}, {}, 0
+        self.docs, self.single, self.reads, self.writes = {}, {}, 0, []
 
     def collection(self, name):
         return FakeCollection(self, name)
@@ -183,6 +189,43 @@ def test_ok_prediction(make_client):
     assert body["risk_level"] == "Good"
     assert body["latest_reading_at"].startswith("2026-10-26T06:00")
     assert body["current"]["sprinkler_on"] is False
+    assert body["model_data_source"] == "synthetic"
+
+
+def test_ok_prediction_is_saved_to_forecast_history(make_client):
+    client, fake = make_client(readings(60))
+    assert get(client).status_code == 200
+    saved = [w for w in fake.writes if w[0] == "forecast_history"]
+    assert len(saved) == 1
+    _, doc_id, data = saved[0]
+    assert doc_id == f"{int(NOW.timestamp() * 1000)}_{int(NOW.timestamp() * 1000)}"
+    assert data["predicted_pig_temp_15min_c"] == pytest.approx(33.0)
+    assert data["predicted_pig_temp_30min_c"] == pytest.approx(33.0)
+    assert data["latest_reading_at"] == NOW
+    assert data["model_version"] == "persistence-test"
+    assert data["model_data_source"] == "synthetic"
+    assert data["synthetic_only_model"] is True
+
+    # A cached response does not write a duplicate document.
+    assert get(client).status_code == 200
+    assert len([w for w in fake.writes if w[0] == "forecast_history"]) == 1
+
+
+def test_non_ok_prediction_is_not_saved(make_client):
+    client, fake = make_client(readings(10))
+    assert get(client).json()["status"] == "insufficient_data"
+    assert [w for w in fake.writes if w[0] == "forecast_history"] == []
+
+
+def test_history_write_failure_does_not_break_prediction(make_client, monkeypatch):
+    client, fake = make_client(readings(60))
+    def fail(doc_id, data):
+        raise RuntimeError("write unavailable")
+    monkeypatch.setattr(client.app.state.prism["source"], "save_forecast", fail)
+    response = get(client)
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    assert [w for w in fake.writes if w[0] == "forecast_history"] == []
 
 
 def test_insufficient_when_no_data(make_client):

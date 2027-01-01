@@ -18,8 +18,13 @@ import 'meds_intake_schedule.dart';
 
 class pig_meds extends StatefulWidget {
   final VoidCallback? onSwitchToStock;
+  final bool showBackButton;
 
-  const pig_meds({super.key, this.onSwitchToStock});
+  const pig_meds({
+    super.key,
+    this.onSwitchToStock,
+    this.showBackButton = false,
+  });
 
   @override
   State<pig_meds> createState() => _pig_medsState();
@@ -37,30 +42,38 @@ class _pig_medsState extends State<pig_meds> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const AppTopBar(),
+          AppTopBar(
+            title: 'Healthcare',
+            showBackButton: widget.showBackButton,
+          ),
           const SizedBox(height: 11),
 
           CustomFeatureHeader(
             title: 'Healthcare',
             icon: Symbols.vaccines,
-            trailing: IconButton(
-              icon: const Icon(Icons.calendar_month_outlined, size: 28),
-              onPressed: () {
-                // 🔹 Get the logged-in user's ID
-                final String? uid = FirebaseAuth.instance.currentUser?.uid;
+            trailing: Semantics(
+              button: true,
+              label: 'Open Medicine Schedule',
+              child: IconButton(
+                tooltip: 'Open Medicine Schedule',
+                icon: const Icon(Icons.calendar_month_outlined, size: 28),
+                onPressed: () {
+                  // 🔹 Get the logged-in user's ID
+                  final String? uid = FirebaseAuth.instance.currentUser?.uid;
 
-                if (uid != null) {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => MedsIntakeScheduleScreen(
-                        // 🔹 Pass the uid to the stream method
-                        intakeStream: context.read<MedicineCubit>().repository.streamUpcomingIntakes(uid),
+                  if (uid != null) {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => MedsIntakeScheduleScreen(
+                          // 🔹 Pass the uid to the stream method
+                          intakeStream: context.read<MedicineCubit>().repository.streamUpcomingIntakes(uid),
+                        ),
                       ),
-                    ),
-                  );
-                }
-              },
+                    );
+                  }
+                },
+              ),
             ),
           ),
 

@@ -5,17 +5,34 @@ import 'package:flutter_file_dialog/flutter_file_dialog.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:intl/intl.dart';
 import 'package:material_symbols_icons/symbols.dart';
+import 'package:prism_app/core/theme/app_theme.dart';
 import 'package:prism_app/core/widgets/app_top_bar.dart';
+import 'package:prism_app/core/widgets/prism_ui.dart';
 
 import '../data/sprinkler_repository.dart';
+import '../data/sprinkler_run_history.dart';
+import '../domain/sprinkler_labels.dart';
 import '../domain/sprinkler_recommendation.dart';
 import 'sprinkler_controller.dart';
 import 'sprinkler_formatting.dart';
+import 'sprinkler_run_widgets.dart';
 
 class SprinklerLogsPage extends StatefulWidget {
-  const SprinklerLogsPage({super.key, required this.controller});
+  const SprinklerLogsPage({
+    super.key,
+    this.controller,
+    this.repository,
+    this.duringRunLoader,
+    this.clock,
+  }) : assert(
+         controller != null || repository != null,
+         'SprinklerLogsPage requires a controller or repository.',
+       );
 
-  final SprinklerController controller;
+  final SprinklerController? controller;
+  final SprinklerLogsRepository? repository;
+  final SprinklerRunHistoryLoader? duringRunLoader;
+  final DateTime Function()? clock;
 
   @override
   State<SprinklerLogsPage> createState() => _SprinklerLogsPageState();
@@ -40,7 +57,13 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
   DateTime? _todayStart;
   Timer? _dayTimer;
 
-  SprinklerController get _controller => widget.controller;
+  SprinklerLogsRepository get _repository =>
+      widget.repository ?? widget.controller!.repository;
+
+  bool get _isActive =>
+      widget.repository != null || (widget.controller?.isActive ?? false);
+
+  DateTime _now() => (widget.clock ?? DateTime.now)();
 
   @override
   void initState() {
@@ -62,11 +85,13 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
     final version = ++_historyVersion;
     _historySub?.cancel();
     final date = _dateFilter;
-    _historySub = _controller.repository
+    final mode = _modeFilter;
+    _historySub = _repository
         .watchRuns(
           from: date,
           until: date?.add(const Duration(days: 1)),
           limit: date == null ? _limit : null,
+          mode: mode,
         )
         .listen(
           (result) {
@@ -75,8 +100,9 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
               _offline = result.fromCache;
               _historyError = false;
               _history = result.value;
-              _moreAvailable =
-                  date == null && (result.value?.length ?? 0) >= _limit;
+                            _moreAvailable =
+                  date == null &&
+                  (result.hasMore ?? (result.value?.length ?? 0) >= _limit);
             });
           },
           onError: (Object error) {
@@ -91,7 +117,7 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
   }
 
   Future<void> _chooseDate() async {
-    final farmToday = sprinklerFarmTime(DateTime.now());
+    final farmToday = sprinklerFarmTime(_now());
     final currentFilter = _dateFilter;
     final farmSelected = currentFilter == null
         ? farmToday
@@ -125,6 +151,18 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
     _watchHistory();
   }
 
+  void _setMode(ActivationMode? mode) {
+    if (_modeFilter == mode) return;
+    setState(() {
+      _modeFilter = mode;
+      _limit = _pageSize;
+      _history = null;
+      _historyError = false;
+      _moreAvailable = false;
+    });
+    _watchHistory();
+  }
+
   void _retry() {
     setState(() {
       _historyError = false;
@@ -135,7 +173,7 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
   }
 
   DateTime _farmTodayStart() {
-    final now = sprinklerFarmTime(DateTime.now());
+    final now = sprinklerFarmTime(_now());
     return sprinklerFarmDayStart(DateTime.utc(now.year, now.month, now.day));
   }
 
@@ -144,7 +182,7 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
     _todayStart = start;
     _todaySub?.cancel();
     _latestSub?.cancel();
-    _todaySub = _controller.repository
+    _todaySub = _repository
         .watchRuns(
           from: start,
           until: start.add(const Duration(days: 1)),
@@ -163,7 +201,7 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
             if (mounted) setState(() => _todayLoaded = false);
           },
         );
-    _latestSub = _controller.repository
+    _latestSub = _repository
         .watchRuns(from: null, until: null, limit: 1)
         .listen(
           (result) {
@@ -187,7 +225,7 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
     show('Preparing export…');
     try {
       // Wait for server data so the file isn't a partial offline copy.
-      final result = await _controller.repository
+      final result = await _repository
           .watchRuns(from: null, until: null, limit: null)
           .firstWhere((r) => !r.fromCache && r.value != null)
           .timeout(const Duration(seconds: 15));
@@ -198,11 +236,11 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
         return;
       }
       // The first character tells Excel the file is UTF-8.
-      final bytes = utf8.encode('﻿${_buildCsv(runs)}');
+            final bytes = utf8.encode('\uFEFF${_buildCsv(runs)}');
       final stamp = DateFormat(
         'yyyyMMdd_HHmm',
-      ).format(sprinklerFarmTime(DateTime.now()));
-            final saved = await FlutterFileDialog.saveFile(
+      ).format(sprinklerFarmTime(_now()));
+      final saved = await FlutterFileDialog.saveFile(
         params: SaveFileDialogParams(
           data: bytes,
           fileName: 'sprinkler_logs_$stamp.csv',
@@ -232,21 +270,19 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
         'Time On',
         'Time Off',
         'Duration (sec)',
-        'Pig Temp On (°C)',
+        'Pig Surface Temperature On (°C)',
         'Humidity On (%)',
-        'Air Temp On (°C)',
-        'Pig Temp Off (°C)',
+        'Air Temperature On (°C)',
+        'Pig Surface Temperature Off (°C)',
         'Humidity Off (%)',
-        'Air Temp Off (°C)',
+        'Air Temperature Off (°C)',
         'Stop Reason',
       ],
       for (final run in runs)
         [
           DateFormat('yyyy-MM-dd').format(sprinklerFarmTime(_startOf(run))),
-          _activationLabel(run.mode),
-          (run.completedAt ?? run.observedOffAt) == null
-              ? 'Not completed'
-              : 'Completed',
+          sprinklerModeLabel(run.mode),
+          sprinklerStatusLabel(run.status),
           clock(run.startedAt),
           clock(run.completedAt ?? run.observedOffAt),
           run.duration?.inSeconds,
@@ -273,42 +309,51 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
 
   @override
   Widget build(BuildContext context) {
-    final runs =
-        (_history ?? const <SprinklerRun>[])
-            .where((run) => _modeFilter == null || run.mode == _modeFilter)
-            .toList()
-          ..sort((a, b) => _startOf(b).compareTo(_startOf(a)));
+    final c = context.prism;
+    final runs = [...?_history]
+      ..sort((a, b) => _startOf(b).compareTo(_startOf(a)));
     final offline = _offline;
     final failed = _historyError;
-    final total = _todayRuns.fold(
-      Duration.zero,
-      (sum, run) => sum + (run.duration ?? Duration.zero),
-    );
+       final today = sprinklerDailyTotals(_todayRuns, _todayStart!, _now());
     final last = _latestRun?.startedAt;
     var lastText = '—';
     if (last != null) {
       final time = sprinklerFarmTime(last);
-      final isToday = DateUtils.isSameDay(
-        time,
-        sprinklerFarmTime(DateTime.now()),
-      );
+      final isToday = DateUtils.isSameDay(time, sprinklerFarmTime(_now()));
       lastText = (isToday ? DateFormat.jm() : DateFormat.MMMd()).format(time);
     }
 
     return Scaffold(
       body: SafeArea(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+          padding: const EdgeInsets.fromLTRB(
+            PrismSpacing.lg,
+            PrismSpacing.lg,
+            PrismSpacing.lg,
+            0,
+          ),
           child: Column(
             children: [
-              const AppTopBar(title: 'Sprinkler Logs', showBackButton: true),
-              const SizedBox(height: 12),
+              AppTopBar(
+                title: 'Sprinkler Logs',
+                showBackButton: true,
+                actions: [
+                  if (_isActive)
+                    IconButton(
+                      tooltip: 'Export logs as CSV',
+                      icon: const Icon(Icons.download_outlined),
+                      onPressed: _exportAllLogs,
+                    ),
+                ],
+              ),
+              const SizedBox(height: PrismSpacing.md),
               Expanded(
                 child: ListView(
                   children: [
-                    if (!_controller.isActive)
-                      const Text(
-                        'Sign in with the farm account to view sprinkler logs.',
+                    if (!_isActive)
+                      Text(
+                        'Sign in with the farm account to view sprinkler history.',
+                        style: PrismText.body.copyWith(color: c.textSecondary),
                       )
                     else ...[
                       if (offline || failed)
@@ -316,11 +361,16 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                           contentPadding: EdgeInsets.zero,
                           leading: Icon(
                             failed ? Symbols.error : Symbols.wifi_off,
+                            color: failed ? c.danger : c.warning,
                           ),
                           title: Text(
                             failed
-                                ? 'Could not sync sprinkler logs'
+                                ? 'Could not sync sprinkler history'
                                 : 'Offline · History may be out of date',
+                            style: PrismText.body.copyWith(
+                              color: c.textPrimary,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                           trailing: TextButton(
                             onPressed: _retry,
@@ -328,20 +378,24 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                           ),
                         ),
                       Row(
+                        spacing: PrismSpacing.sm,
                         children: [
                           _statCard(
                             Symbols.water_drop,
                             "Today's Runs",
-                            !_todayLoaded
+                                                        !_todayLoaded
                                 ? '—'
-                                : _todayRuns.length == 1
+                                : today.count == 1
                                 ? '1 run'
-                                : '${_todayRuns.length} runs',
+                                : '${today.count} runs',
                           ),
                           _statCard(
                             Symbols.timer,
-                            'Total Duration',
-                            _todayLoaded ? formatSprinklerDuration(total) : '—',
+                            "Today's Duration",
+                                                        _todayLoaded
+                                ? '${formatSprinklerDuration(today.duration)}'
+                                      '${today.durationIncomplete ? '+' : ''}'
+                                : '—',
                           ),
                           _statCard(
                             Symbols.check_circle,
@@ -350,16 +404,17 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                           ),
                         ],
                       ),
-                      const SizedBox(height: 8),
+                      const SizedBox(height: PrismSpacing.sm),
                       SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
                         child: Row(
-                          spacing: 8,
+                          spacing: PrismSpacing.sm,
                           children: [
                             InputChip(
-                              avatar: const Icon(
+                              avatar: Icon(
                                 Symbols.calendar_month,
                                 size: 18,
+                                color: c.water,
                               ),
                               label: Text(
                                 _dateFilter == null
@@ -372,6 +427,8 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                               onDeleted: _dateFilter == null
                                   ? null
                                   : () => _setDate(null),
+                              deleteIconColor: c.textMuted,
+                              backgroundColor: c.surface,
                             ),
                             for (final (label, mode) in const [
                               ('All', null),
@@ -382,28 +439,41 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                                 label: Text(label),
                                 selected: _modeFilter == mode,
                                 showCheckmark: false,
-                                onSelected: (_) =>
-                                    setState(() => _modeFilter = mode),
+                                selectedColor: c.infoContainer,
+                                backgroundColor: c.surface,
+                                labelStyle: PrismText.label.copyWith(
+                                  color: _modeFilter == mode
+                                      ? c.info
+                                      : c.textSecondary,
+                                ),
+                                onSelected: (_) => _setMode(mode),
                               ),
                           ],
                         ),
                       ),
-                      const SizedBox(height: 8),
+                      const SizedBox(height: PrismSpacing.sm),
                       if (runs.isEmpty)
                         if (_history == null && !offline && !failed)
-                          const LinearProgressIndicator()
+                          const _SprinklerLogsSkeleton()
                         else
-                          Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 16),
-                            child: Text(
-                              offline || failed
-                                  ? 'Sprinkler records are unavailable.'
-                                  : _modeFilter != null
-                                  ? 'No matching sprinkler records.'
-                                  : _dateFilter == null
-                                  ? 'No sprinkler records yet.'
-                                  : 'No sprinkler records for this date.',
-                            ),
+                          _emptyState(
+                            icon: failed || offline
+                                ? Symbols.wifi_off
+                                : Symbols.water_drop,
+                            title: failed || offline
+                                ? 'Sprinkler records unavailable'
+                                : _modeFilter != null
+                                ? 'No matching sprinkler runs'
+                                : _dateFilter != null
+                                ? 'No sprinkler runs on this date'
+                                : 'No sprinkler runs recorded yet',
+                            message: failed || offline
+                                ? 'Check your connection and tap Retry to load sprinkler history.'
+                                : _modeFilter != null
+                                ? 'Try a different activation mode or clear the date filter.'
+                                : _dateFilter != null
+                                ? 'Choose another date or clear the date filter.'
+                                : 'Sprinkler runs will appear here after the sprinkler turns on, whether manually or by schedule.',
                           ),
                       ..._groupedRuns(runs),
                       if (_moreAvailable)
@@ -419,7 +489,7 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                             child: const Text('Load more'),
                           ),
                         ),
-                      const SizedBox(height: 12),
+                      const SizedBox(height: PrismSpacing.md),
                     ],
                   ],
                 ),
@@ -431,103 +501,71 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
     );
   }
 
-  Widget _runTile(SprinklerRun run) {
-    final theme = Theme.of(context);
-    final duration = run.duration;
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: () => _showRunDetails(run),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            children: [
-              const CircleAvatar(child: Icon(Symbols.water_drop)),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.teal.withValues(alpha: 0.15),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            _activationLabel(run.mode),
-                            style: theme.textTheme.labelSmall,
-                          ),
-                        ),
-                        Text(
-                          run.startedAt == null
-                              ? 'Unavailable'
-                              : DateFormat.jm().format(
-                                  sprinklerFarmTime(run.startedAt!),
-                                ),
-                          style: theme.textTheme.titleMedium,
-                        ),
-                        if (duration != null)
-                          Text(
-                            'Duration: ${formatSprinklerDuration(duration)}',
-                            style: theme.textTheme.bodySmall,
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      _readingSummary(run.measurements),
-                      style: theme.textTheme.bodySmall,
-                    ),
-                  ],
+  Widget _emptyState({
+    required IconData icon,
+    required String title,
+    required String message,
+  }) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: PrismSpacing.lg),
+    child: PrismEmptyState(icon: icon, title: title, message: message),
+  );
+
+  Future<void> _showRunDetails(SprinklerRun run) => showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    backgroundColor: context.prism.surface,
+    builder: (context) => SprinklerRunDetailsSheet(
+      run: run,
+      historyLoader: widget.duringRunLoader,
+      clock: widget.clock,
+    ),
+  );
+
+  DateTime _startOf(SprinklerRun run) => run.startedAt ?? run.recordedAt;
+
+  Widget _statCard(IconData icon, String label, String value) {
+    final c = context.prism;
+    return Expanded(
+      child: PrismCard(
+        padding: const EdgeInsets.all(PrismSpacing.sm),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 18, color: c.water),
+            const SizedBox(height: PrismSpacing.xs),
+            SizedBox(
+              height: 32,
+              child: Center(
+                child: Text(
+                  label,
+                  textAlign: TextAlign.center,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: PrismText.caption.copyWith(color: c.textSecondary),
                 ),
               ),
-              const Icon(Symbols.chevron_right),
-            ],
-          ),
+            ),
+            const SizedBox(height: 2),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                value,
+                style: PrismText.label.copyWith(
+                  fontSize: 14,
+                  color: c.textPrimary,
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
   }
 
-  DateTime _startOf(SprinklerRun run) => run.startedAt ?? run.recordedAt;
-
-  String _readingSummary(SprinklerMeasurements m) =>
-      'Pig: ${formatSprinklerReading(m.surface, ' °C')} · '
-      'Humidity: ${formatSprinklerReading(m.humidity, '%')} · '
-      'Air: ${formatSprinklerReading(m.air, ' °C')}';
-
-  Widget _statCard(IconData icon, String label, String value) => Expanded(
-    child: Card(
-      child: Padding(
-        padding: const EdgeInsets.all(8),
-        child: Column(
-          children: [
-            Icon(icon, size: 20),
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(label, style: Theme.of(context).textTheme.bodySmall),
-            ),
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(value, style: Theme.of(context).textTheme.titleMedium),
-            ),
-          ],
-        ),
-      ),
-    ),
-  );
-
   List<Widget> _groupedRuns(List<SprinklerRun> runs) {
-    final now = sprinklerFarmTime(DateTime.now());
+    final now = sprinklerFarmTime(_now());
     final today = DateTime(now.year, now.month, now.day);
     final yesterday = DateTime(now.year, now.month, now.day - 1);
     final groups = <DateTime, List<SprinklerRun>>{};
@@ -535,10 +573,12 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
       final d = sprinklerFarmTime(_startOf(run));
       groups.putIfAbsent(DateTime(d.year, d.month, d.day), () => []).add(run);
     }
+    final c = context.prism;
+    final latestNow = _now();
     return [
       for (final MapEntry(key: day, value: items) in groups.entries) ...[
         Padding(
-          padding: const EdgeInsets.fromLTRB(4, 12, 4, 4),
+          padding: const EdgeInsets.fromLTRB(4, PrismSpacing.md, 4, 4),
           child: Row(
             children: [
               Expanded(
@@ -548,239 +588,79 @@ class _SprinklerLogsPageState extends State<SprinklerLogsPage> {
                       : day == yesterday
                       ? 'Yesterday · '
                       : ''}${DateFormat.yMMMMd().format(day)}',
-                  style: Theme.of(context).textTheme.titleSmall,
+                  style: PrismText.label.copyWith(
+                    fontSize: 14,
+                    color: c.textPrimary,
+                  ),
                 ),
               ),
               // The oldest group may be cut off by paging, so hide its count.
               if (!(_moreAvailable && day == groups.keys.last))
-                Text(items.length == 1 ? '1 run' : '${items.length} runs'),
+                Text(
+                  items.length == 1 ? '1 run' : '${items.length} runs',
+                  style: PrismText.caption.copyWith(color: c.textMuted),
+                ),
             ],
           ),
         ),
-        ...items.map(_runTile),
+        for (final run in items)
+          SprinklerRunCard(
+            run: run,
+            now: latestNow,
+            onTap: () => _showRunDetails(run),
+          ),
       ],
     ];
   }
-
-  Future<void> _showRunDetails(SprinklerRun run) => showModalBottomSheet<void>(
-    context: context,
-    isScrollControlled: true,
-    useSafeArea: true,
-    showDragHandle: true,
-    builder: (context) {
-      final theme = Theme.of(context);
-      final date = sprinklerFarmTime(_startOf(run));
-      final end = run.completedAt ?? run.observedOffAt;
-      final duration = run.duration;
-      final status = end == null ? 'Not completed' : 'Completed';
-      final command = switch (run.mode) {
-        ActivationMode.manual => 'Manual trigger via App',
-        ActivationMode.automatic => 'Scheduled trigger',
-        ActivationMode.unknown => 'Unknown',
-      };
-      return SafeArea(
-        top: false,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Semantics(
-                      header: true,
-                      child: Text(
-                        DateFormat.yMMMMd().format(date),
-                        style: theme.textTheme.headlineSmall,
-                      ),
-                    ),
-                  ),
-                  IconButton.filledTonal(
-                    icon: const Icon(Symbols.close),
-                    tooltip: 'Close',
-                    onPressed: () => Navigator.of(context).pop(),
-                  ),
-                ],
-              ),
-              Wrap(
-                spacing: 8,
-                children: [
-                  Chip(label: Text(_activationLabel(run.mode))),
-                  if (duration != null)
-                    Chip(
-                      avatar: const Icon(Symbols.timer, size: 18),
-                      label: Text(formatSprinklerDuration(duration)),
-                    ),
-                ],
-              ),
-              Text(status),
-              const SizedBox(height: 16),
-              _RunReadings(
-                label: 'Time activated (On)',
-                time: _detailTime(run.startedAt, date),
-                measurements: run.measurements,
-                sampledAt: run.activationSampleAt,
-                icon: Symbols.play_circle,
-                color: Colors.green,
-              ),
-              _RunReadings(
-                label: 'Time stopped (Off)',
-                time: _detailTime(end, date),
-                measurements: run.completionMeasurements,
-                sampledAt: run.completionSampleAt,
-                icon: Symbols.stop_circle,
-                color: Colors.red,
-                note: run.stopReason,
-              ),
-              Row(
-                children: [
-                  Expanded(child: Text('Command: $command')),
-                  OutlinedButton(
-                    onPressed: () {
-                      Navigator.of(context).pop();
-                      _exportAllLogs();
-                    },
-                    child: const Text('Export All Logs'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      );
-    },
-  );
 }
 
-String _activationLabel(ActivationMode mode) => switch (mode) {
-  ActivationMode.manual => 'Manual',
-  ActivationMode.automatic => 'Scheduled',
-  ActivationMode.unknown => 'Unknown activation',
-};
-
-String _detailTime(DateTime? time, DateTime headerDate) {
-  if (time == null) return 'Unavailable';
-  final farmTime = sprinklerFarmTime(time);
-  final formatter = DateUtils.isSameDay(farmTime, headerDate)
-      ? DateFormat('h:mm:ss a')
-      : DateFormat('MMM d, h:mm:ss a');
-  return formatter.format(farmTime);
-}
-
-class _RunReadings extends StatelessWidget {
-  const _RunReadings({
-    required this.label,
-    required this.time,
-    required this.measurements,
-    required this.icon,
-    required this.color,
-    this.sampledAt,
-    this.note,
-  });
-
-  final String label;
-  final String time;
-  final SprinklerMeasurements measurements;
-  final IconData icon;
-  final Color color;
-  final DateTime? sampledAt;
-  final String? note;
+class _SprinklerLogsSkeleton extends StatelessWidget {
+  const _SprinklerLogsSkeleton();
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final readings = [
-      (Symbols.savings, 'Pig Surface Temp', measurements.surface, ' °C'),
-      (Symbols.water_drop, 'Humidity', measurements.humidity, '%'),
-      (Symbols.thermostat, 'Air Temperature', measurements.air, ' °C'),
-    ];
-    return IntrinsicHeight(
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Column(
-            children: [
-              const SizedBox(height: 12),
-              CircleAvatar(
-                radius: 16,
-                backgroundColor: color.withValues(alpha: 0.15),
-                child: Icon(icon, size: 20, color: color),
-              ),
-              Expanded(
-                child: Container(
-                  width: 2,
-                  color: theme.colorScheme.outlineVariant,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Card.outlined(
-              margin: const EdgeInsets.only(bottom: 12),
-              child: Padding(
-                padding: const EdgeInsets.all(14),
+    final c = context.prism;
+    Widget bar(double width, double height) => Container(
+      width: width,
+      height: height,
+      decoration: BoxDecoration(
+        color: c.surfaceAlt,
+        borderRadius: BorderRadius.circular(6),
+      ),
+    );
+    return Semantics(
+      label: 'Loading sprinkler logs',
+      child: ExcludeSemantics(
+        child: Column(
+          key: const ValueKey('sprinkler-logs-loading'),
+          children: [
+            for (var i = 0; i < 3; i++)
+              PrismCard(
+                margin: const EdgeInsets.only(bottom: PrismSpacing.sm),
+                padding: const EdgeInsets.all(PrismSpacing.md),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
                       children: [
-                        Expanded(
-                          child: Semantics(
-                            header: true,
-                            child: Text(
-                              label,
-                              style: theme.textTheme.titleSmall,
-                            ),
-                          ),
-                        ),
-                        Text(
-                          time,
-                          style: theme.textTheme.labelLarge?.copyWith(
-                            color: theme.colorScheme.primary,
-                          ),
-                        ),
+                        bar(72, 20),
+                        const SizedBox(width: PrismSpacing.sm),
+                        bar(88, 20),
                       ],
                     ),
-                    if (sampledAt case final sample?)
-                      Text(
-                        'Historical sample at ${DateFormat('h:mm:ss a').format(sprinklerFarmTime(sample))}',
-                        style: theme.textTheme.bodySmall,
-                      ),
-                    const Divider(),
-                    for (final (readingIcon, name, value, unit) in readings)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 3),
-                        child: Row(
-                          children: [
-                            Icon(readingIcon, size: 18),
-                            const SizedBox(width: 8),
-                            Expanded(child: Text(name)),
-                            Text(
-                              formatSprinklerReading(value, unit),
-                              style: theme.textTheme.titleSmall,
-                            ),
-                          ],
-                        ),
-                      ),
-                    if (note case final text?)
-                      Container(
-                        width: double.infinity,
-                        margin: const EdgeInsets.only(top: 8),
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: theme.colorScheme.surfaceContainerHighest,
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Text(text),
-                      ),
+                    const SizedBox(height: PrismSpacing.md),
+                    bar(170, 15),
+                    const SizedBox(height: PrismSpacing.sm),
+                    bar(120, 12),
+                    const SizedBox(height: PrismSpacing.md),
+                    bar(130, 12),
+                    const SizedBox(height: 6),
+                    bar(96, 15),
                   ],
                 ),
               ),
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
