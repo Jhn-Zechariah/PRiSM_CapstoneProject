@@ -1520,24 +1520,27 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
           if (badge != null)
             Padding(padding: const EdgeInsets.only(top: 10), child: badge),
           ...body,
-          if (details.isNotEmpty)
+                 if (details.isNotEmpty)
             Theme(
               data: Theme.of(
                 context,
               ).copyWith(dividerColor: Colors.transparent),
-              child: ExpansionTile(
-                tilePadding: EdgeInsets.zero,
-                childrenPadding: EdgeInsets.zero,
-                expandedCrossAxisAlignment: CrossAxisAlignment.start,
-                title: Text(
-                  'Details',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w700,
-                    color: _text,
+              child: Material(
+                type: MaterialType.transparency,
+                child: ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  childrenPadding: EdgeInsets.zero,
+                  expandedCrossAxisAlignment: CrossAxisAlignment.start,
+                  title: Text(
+                    'Details',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: _text,
+                    ),
                   ),
+                  children: details,
                 ),
-                children: details,
               ),
             ),
         ],

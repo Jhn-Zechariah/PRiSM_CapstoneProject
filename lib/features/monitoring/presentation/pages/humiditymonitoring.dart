@@ -1,4 +1,4 @@
-import 'package:prism_app/core/services/account_cache_policy.dart';
+﻿import 'package:prism_app/core/services/account_cache_policy.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
@@ -448,7 +448,7 @@ class _HumidityMonitoringState extends State<HumidityMonitoring>
         _kChartLeftPad + _kChartRightPad + endMapped * _todayChartPxPerHour;
     final minW = MediaQuery.of(context).size.width - 56;
     return w < minW ? minW : w;
-  }
+  } 
 
   // Pixel position of the newest reading on Today's canvas.
   double _todayLatestPx() {
